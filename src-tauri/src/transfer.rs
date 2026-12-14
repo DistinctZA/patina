@@ -6,6 +6,7 @@
 
 use crate::fs_ops::{StagingDir, check_not_into_itself, file_name, rename_exclusive, unique_target};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -97,7 +98,8 @@ impl<'a> Ticker<'a> {
     }
 }
 
-enum Action {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
     /// Same disk: just rename.
     Rename,
     Copy,
@@ -105,13 +107,51 @@ enum Action {
     CopyThenDelete,
 }
 
-/// Copies or moves `sources` into `dest_dir`. Nothing is overwritten: name
-/// clashes get "copy" names.
-pub fn transfer(sources: &[PathBuf], dest_dir: &Path, mode: Mode, t: &mut Ticker) -> io::Result<()> {
-    let dest_dev = fs::metadata(dest_dir)?.dev();
-    let mut plan = Vec::new();
+/// Tag results can include a folder and its children. Reject those batches
+/// before moving anything, even when one parent was reached through a symlink.
+/// Resolve each parent once, leaving the selected links themselves intact.
+fn source_parents(sources: &[PathBuf]) -> io::Result<HashMap<&Path, PathBuf>> {
+    let mut parents = HashMap::new();
+    let mut paths = HashSet::with_capacity(sources.len());
     for src in sources {
-        let same_disk = fs::symlink_metadata(src)?.dev() == dest_dev;
+        let parent = src.parent()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Can't transfer the root folder"))?;
+        let resolved = match parents.entry(parent) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let path = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+                entry.insert(fs::canonicalize(path)?)
+            }
+        };
+        let name = src.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Invalid source path"))?;
+        if !paths.insert(resolved.join(name)) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "The same item was selected twice"));
+        }
+    }
+    if parents.len() > 1 {
+        let original: HashSet<_> = sources.iter().map(|p| p.as_path()).collect();
+        if parents.iter().any(|(parent, resolved)| {
+            parent.ancestors().any(|p| original.contains(p)) || resolved.ancestors().any(|p| paths.contains(p))
+        }) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "Transfer a folder and its contents separately"));
+        }
+    }
+    Ok(parents)
+}
+
+pub(crate) fn plan_transfer(
+    sources: &[PathBuf], dest_dir: &Path, mode: Mode,
+) -> io::Result<Vec<(PathBuf, PathBuf, Action)>> {
+    let dest = fs::canonicalize(dest_dir)?;
+    let dest_meta = fs::metadata(&dest)?;
+    if !dest_meta.is_dir() {
+        return Err(io::Error::new(ErrorKind::NotADirectory, "Choose a destination folder"));
+    }
+    let parents = source_parents(sources)?;
+    let mut plan = Vec::with_capacity(sources.len());
+    for src in sources {
+        let meta = fs::symlink_metadata(src)?;
+        let same_disk = meta.dev() == dest_meta.dev();
         let action = match mode {
             Mode::Copy => Action::Copy,
             Mode::Move | Mode::Auto if same_disk => Action::Rename,
@@ -119,29 +159,35 @@ pub fn transfer(sources: &[PathBuf], dest_dir: &Path, mode: Mode, t: &mut Ticker
             Mode::Auto => Action::Copy,
         };
         // Moving something into the folder it's already in does nothing.
-        if matches!(action, Action::Rename | Action::CopyThenDelete) && src.parent() == Some(dest_dir) {
+        let parent = &parents[src.parent().unwrap()];
+        if action != Action::Copy && parent == &dest {
             continue;
         }
-        plan.push((src.clone(), dest_dir.to_path_buf(), action));
+        if meta.is_dir() && dest.starts_with(parent.join(src.file_name().unwrap())) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, format!("Can't put \"{}\" inside itself", file_name(src)?)));
+        }
+        plan.push((src.clone(), dest.clone(), action));
     }
-    run(plan, t)
+    Ok(plan)
+}
+
+/// Copies or moves `sources` into `dest_dir`. Nothing is overwritten: name
+/// clashes get "copy" names.
+pub fn transfer(sources: &[PathBuf], dest_dir: &Path, mode: Mode, t: &mut Ticker) -> io::Result<()> {
+    run(plan_transfer(sources, dest_dir, mode)?, t)
 }
 
 /// Copies each item next to itself ("name copy", like Finder's Duplicate).
 pub fn duplicate(sources: &[PathBuf], t: &mut Ticker) -> io::Result<()> {
+    let parents = source_parents(sources)?;
     let plan = sources
         .iter()
-        .map(|src| {
-            let parent = src
-                .parent()
-                .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Can't duplicate the root folder"))?;
-            Ok((src.clone(), parent.to_path_buf(), Action::Copy))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+        .map(|src| (src.clone(), parents[src.parent().unwrap()].clone(), Action::Copy))
+        .collect();
     run(plan, t)
 }
 
-fn run(plan: Vec<(PathBuf, PathBuf, Action)>, t: &mut Ticker) -> io::Result<()> {
+pub(crate) fn run(plan: Vec<(PathBuf, PathBuf, Action)>, t: &mut Ticker) -> io::Result<()> {
     // Count what will be copied first, so the bar has a total.
     for (src, _, action) in &plan {
         match action {
@@ -367,6 +413,15 @@ fn copy_tree(
 ) -> io::Result<()> {
     t.check()?;
     let meta = fs::symlink_metadata(src)?;
+    // Two distinct names (e.g. A and a) may be the same on this volume.
+    // Reject even existing directories: macOS copyfile can otherwise treat
+    // one as a container. Each creation below also claims its name exclusively.
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(io::Error::new(ErrorKind::AlreadyExists, format!(
+            "“{}” conflicts with another name on the destination drive. Rename one of the items and try again.",
+            src.display()
+        )));
+    }
     if meta.file_type().is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(src)?, dest)?;
         #[cfg(target_os = "macos")]
@@ -382,16 +437,17 @@ fn copy_tree(
         // Apply metadata after the children, so copying still works for
         // read-only folders and doesn't change the preserved modification date.
         copy_metadata(src, dest)?;
-    } else {
+    } else if meta.is_file() {
         t.working_on(t.state.verb, src);
         if meta.dev() != dest_dev && meta.len() >= CHUNKED_MIN {
             copy_chunked(src, dest, t)?;
         } else {
-            // On APFS within a disk this is a clone: instant, and takes no space.
-            fs::copy(src, dest)?;
+            copy_file_exclusive(src, dest)?;
             t.add(meta.len(), 0)?;
         }
         t.add(0, 1)?;
+    } else {
+        return Err(io::Error::new(ErrorKind::Unsupported, format!("Can't copy the special file “{}”", src.display())));
     }
     record(src, dest, meta)
 }
@@ -436,16 +492,33 @@ fn metadata_flags(path: &Path) -> io::Result<libc::copyfile_flags_t> {
 }
 
 #[cfg(target_os = "macos")]
-fn copy_metadata(src: &Path, dest: &Path) -> io::Result<()> {
+fn copy_native(src: &Path, dest: &Path, flags: libc::copyfile_flags_t) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let src = CString::new(src.as_os_str().as_bytes())?;
     let dest = CString::new(dest.as_os_str().as_bytes())?;
-    // Includes Finder tags, ACLs, permissions and dates, without copying data.
-    let result = unsafe {
-        libc::copyfile(src.as_ptr(), dest.as_ptr(), std::ptr::null_mut(), libc::COPYFILE_METADATA | libc::COPYFILE_NOFOLLOW)
-    };
+    let flags = flags | libc::COPYFILE_METADATA | libc::COPYFILE_NOFOLLOW;
+    let result = unsafe { libc::copyfile(src.as_ptr(), dest.as_ptr(), std::ptr::null_mut(), flags) };
     if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "macos")]
+fn copy_file_exclusive(src: &Path, dest: &Path) -> io::Result<()> {
+    // Try an APFS clone, falling back to a native data + metadata copy.
+    copy_native(src, dest, libc::COPYFILE_DATA | libc::COPYFILE_EXCL | libc::COPYFILE_CLONE)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_file_exclusive(src: &Path, dest: &Path) -> io::Result<()> {
+    let mut reader = fs::File::open(src)?;
+    let mut writer = fs::File::create_new(dest)?;
+    io::copy(&mut reader, &mut writer)?;
+    copy_metadata(src, dest)
+}
+
+#[cfg(target_os = "macos")]
+fn copy_metadata(src: &Path, dest: &Path) -> io::Result<()> {
+    copy_native(src, dest, 0)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -539,6 +612,95 @@ mod tests {
         assert_eq!(Mode::parse("copy"), Mode::Copy);
         assert_eq!(Mode::parse("anything"), Mode::Auto);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn moves_to_the_same_folder_through_a_symlink_do_nothing() {
+        let root = temp_dir("same-folder-alias");
+        let folder = root.join("folder");
+        let alias = root.join("alias");
+        fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &alias).unwrap();
+        fs::write(folder.join("notes"), "original").unwrap();
+        for mode in [Mode::Move, Mode::Auto] {
+            quiet(|t| transfer(&[folder.join("notes")], &alias, mode, t)).unwrap();
+            quiet(|t| transfer(&[alias.join("notes")], &folder, mode, t)).unwrap();
+        }
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(folder.join("notes")).unwrap(), "original");
+        quiet(|t| transfer(&[folder.join("notes")], &alias, Mode::Copy, t)).unwrap();
+        assert_eq!(fs::read_to_string(folder.join("notes copy")).unwrap(), "original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overlapping_sources_are_rejected_before_any_transfer() {
+        let root = temp_dir("overlap");
+        let folder = root.join("folder");
+        let dest = root.join("dest");
+        fs::create_dir_all(folder.join("child")).unwrap();
+        fs::write(folder.join("child/notes"), "original").unwrap();
+        fs::write(root.join("unrelated"), "untouched").unwrap();
+        fs::create_dir(&dest).unwrap();
+        std::os::unix::fs::symlink(&folder, root.join("alias")).unwrap();
+        for child in [folder.join("child"), root.join("alias/child/notes")] {
+            for pair in [[&folder, &child], [&child, &folder]] {
+                let batch = [root.join("unrelated"), pair[0].clone(), pair[1].clone()];
+                for mode in [Mode::Move, Mode::Auto, Mode::Copy] {
+                    let error = quiet(|t| transfer(&batch, &dest, mode, t)).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                }
+                assert!(quiet(|t| duplicate(&batch, t)).is_err());
+            }
+        }
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+        assert_eq!(fs::read_to_string(folder.join("child/notes")).unwrap(), "original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exclusive_file_copy_keeps_metadata_and_refuses_to_replace_a_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("exclusive-file");
+        let src = root.join("source");
+        let dest = root.join("dest");
+        fs::write(&src, "original").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        xattr::set(&src, "com.example.patina-test", b"tag").unwrap();
+        copy_file_exclusive(&src, &dest).unwrap();
+        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(xattr::get(&dest, "com.example.patina-test").unwrap().unwrap(), b"tag");
+        fs::write(&src, "different").unwrap();
+        assert_eq!(copy_file_exclusive(&src, &dest).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nested_name_collision_aborts_move_and_keeps_source() {
+        let root = temp_dir("nested-collision");
+        let src = root.join("source");
+        let dest = root.join("dest");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(src.join("notes"), "original").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut ticker = Ticker::new(&cancel, |p| {
+            // Simulate a sibling already occupying the same destination name
+            // without requiring separate case-sensitive and insensitive disks.
+            if p.done_items == 1 && p.current.is_empty() {
+                let stage = fs::read_dir(&dest).unwrap().next().unwrap().unwrap().path();
+                fs::write(stage.join("item/notes"), "sibling").unwrap();
+            }
+        });
+        ticker.every = Duration::ZERO;
+        let dev = fs::metadata(&dest).unwrap().dev();
+        let error = copy_cleanly(&src, &dest, dev, &mut ticker, true).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(src.join("notes")).unwrap(), "original");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -760,7 +922,7 @@ mod tests {
                             // Release every job just before destination allocation.
                             if p.current.is_empty() { barrier.wait(); }
                         });
-                        transfer(&[src.clone()], dest, mode, &mut ticker).unwrap();
+                        transfer(std::slice::from_ref(src), dest, mode, &mut ticker).unwrap();
                     });
                 }
             });
@@ -820,7 +982,7 @@ mod tests {
                 quiet(|t| copy_cleanly(&src, &dest, device, t, true)).unwrap();
                 assert!(!src.exists());
             } else {
-                quiet(|t| transfer(&[src.clone()], &dest, Mode::Copy, t)).unwrap();
+                quiet(|t| transfer(std::slice::from_ref(&src), &dest, Mode::Copy, t)).unwrap();
             }
             let copy = dest.join("private");
             assert_eq!(fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o700);

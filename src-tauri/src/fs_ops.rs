@@ -114,11 +114,11 @@ fn statvfs(path: &Path) -> Option<libc::statvfs> {
 }
 
 pub fn available_space(path: &Path) -> Option<u64> {
-    statvfs(path).map(|s| s.f_bavail as u64 * s.f_frsize as u64)
+    statvfs(path).map(|s| s.f_bavail as u64 * s.f_frsize)
 }
 
 fn total_space(path: &Path) -> Option<u64> {
-    statvfs(path).map(|s| s.f_blocks as u64 * s.f_frsize as u64)
+    statvfs(path).map(|s| s.f_blocks as u64 * s.f_frsize)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -525,13 +525,13 @@ pub(crate) fn file_name(src: &Path) -> io::Result<String> {
 
 pub(crate) fn check_not_into_itself(src: &Path, dest_dir: &Path) -> io::Result<()> {
     let dest = fs::canonicalize(dest_dir)?;
-    if let Ok(src) = fs::canonicalize(src) {
-        if dest.starts_with(&src) {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("Can't put \"{}\" inside itself", file_name(&src)?),
-            ));
-        }
+    if let Ok(src) = fs::canonicalize(src)
+        && dest.starts_with(&src)
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("Can't put \"{}\" inside itself", file_name(&src)?),
+        ));
     }
     Ok(())
 }
