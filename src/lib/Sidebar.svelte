@@ -1,7 +1,6 @@
 <script lang="ts">
   import {
     AppWindow,
-    Check,
     ChevronDown,
     CircleArrowDown,
     Clapperboard,
@@ -18,6 +17,7 @@
     X,
   } from "@lucide/svelte";
   import AppVersion from "./AppVersion.svelte";
+  import type { MenuItem } from "./ContextMenu.svelte";
   import { FINDER_TAGS, TAG_COLORS, basename, formatSize, type SidebarData } from "./api";
   import { consumeClick, drag, startDrag } from "./drag.svelte";
 
@@ -34,6 +34,7 @@
     onshow,
     onresetfavorites,
     onclearrecents,
+    onmenu,
   }: {
     data: SidebarData | null;
     current: string;
@@ -51,6 +52,7 @@
     onshow: (section: string) => void;
     onresetfavorites: () => void;
     onclearrecents: () => void;
+    onmenu: (event: MouseEvent, items: MenuItem[]) => void;
   } = $props();
 
   /** Sections that can be switched on and off, in sidebar order. */
@@ -61,17 +63,19 @@
     { id: "tags", label: "Tags" },
   ];
 
-  let menu = $state<{ x: number; y: number } | null>(null);
-
   function openMenu(e: MouseEvent) {
     e.preventDefault();
-    // Keep the menu on screen near the bottom of the window.
-    menu = { x: e.clientX, y: Math.min(e.clientY, window.innerHeight - 250) };
-  }
-
-  function choose(action: () => void) {
-    action();
-    menu = null;
+    onmenu(e, [
+      { heading: "Show in Sidebar" },
+      ...SECTIONS.map((sec) => ({
+        label: sec.label,
+        checked: !hidden.includes(sec.id),
+        action: () => onshow(sec.id),
+      })),
+      "separator",
+      { label: "Reset Favourites", disabled: !customFavorites, action: onresetfavorites },
+      { label: "Clear Recents", disabled: !recents.length, action: onclearrecents },
+    ]);
   }
 
   const ICONS = {
@@ -108,11 +112,6 @@
     <span class="chevron" class:closed={collapsed.includes(name)}><ChevronDown size={13} /></span>
   </button>
 {/snippet}
-
-<svelte:window
-  onmousedown={(e) => menu && !(e.target as Element).closest(".menu") && (menu = null)}
-  onkeydown={(e) => menu && e.key === "Escape" && (menu = null)}
-/>
 
 <aside class="sidebar" oncontextmenu={openMenu}>
   <!-- Room for the window's traffic-light buttons, and a handle to drag the window. -->
@@ -220,25 +219,6 @@
 
   <AppVersion />
 </aside>
-
-{#if menu}
-  <div class="menu" role="menu" style:left="{menu.x}px" style:top="{menu.y}px">
-    <p>Show in Sidebar</p>
-    {#each SECTIONS as sec (sec.id)}
-      <button role="menuitemcheckbox" aria-checked={!hidden.includes(sec.id)} onclick={() => choose(() => onshow(sec.id))}>
-        <span class="tick">{#if !hidden.includes(sec.id)}<Check size={13} />{/if}</span>
-        {sec.label}
-      </button>
-    {/each}
-    <hr />
-    <button role="menuitem" disabled={!customFavorites} onclick={() => choose(onresetfavorites)}>
-      <span class="tick"></span>Reset Favourites
-    </button>
-    <button role="menuitem" disabled={!recents.length} onclick={() => choose(onclearrecents)}>
-      <span class="tick"></span>Clear Recents
-    </button>
-  </div>
-{/if}
 
 <style>
   /* An inset card, darker than the window around it. */
@@ -385,49 +365,6 @@
     margin: 12px 8px;
     font-size: 12px;
     color: var(--faint);
-  }
-
-  .menu {
-    position: fixed;
-    z-index: 60;
-    min-width: 190px;
-    padding: 5px;
-    border-radius: 9px;
-    background: var(--panel);
-    border: 1px solid var(--line);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
-  }
-  .menu p {
-    margin: 3px 8px 5px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--faint);
-  }
-  .menu button {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    width: 100%;
-    padding: 4px 8px;
-    border-radius: 5px;
-    font-size: 13px;
-    text-align: left;
-  }
-  .menu button:hover:not(:disabled) {
-    background: var(--blue);
-    color: #fff;
-  }
-  .menu button:disabled {
-    color: var(--faint);
-  }
-  .tick {
-    display: grid;
-    width: 14px;
-  }
-  .menu hr {
-    margin: 5px 4px;
-    border: 0;
-    border-top: 1px solid var(--line);
   }
 
   .tail {

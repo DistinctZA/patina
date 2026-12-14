@@ -41,7 +41,9 @@
 </script>
 
 <div class="gallery">
-  <div class="stage">
+  <div class="stage" role="presentation" oncontextmenu={(e) => {
+    if (current && e.target !== e.currentTarget) oncontext(e, pane.cursor);
+  }}>
     {#if current}
       {#key current.path}
         {#if mediaOf(current) === "image" && !imageFailed}
@@ -83,12 +85,7 @@
             startDrag(e, () => ({ kind: "entries", entries: pane.targets() }));
           }}
           ondblclick={() => pane.open(entry)}
-          oncontextmenu={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            if (!pane.selected.has(entry.path)) pane.moveCursor(index);
-            oncontext(e, index);
-          }}
+          oncontextmenu={(e) => oncontext(e, index)}
           title={entry.name}
           role="option"
           aria-selected={index === pane.cursor}

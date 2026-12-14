@@ -169,15 +169,6 @@
     return out;
   }
 
-  /** Right-click selects the item first (unless it's already selected). */
-  function rowMenu(e: MouseEvent, index: number) {
-    e.preventDefault();
-    e.stopPropagation();
-    onactivate();
-    if (!pane.selected.has(pane.entries[index].path)) pane.moveCursor(index);
-    oncontext(e, index);
-  }
-
   /** Select on press; dragging afterwards carries the selection. */
   function pickRow(index: number, e: MouseEvent) {
     pane.press(index, e);
@@ -196,11 +187,7 @@
   class:active
   class:drop-into={drag.over === "pane" && isDropTarget(pane.path)}
   onmousedown={onactivate}
-  oncontextmenu={(e) => {
-    e.preventDefault();
-    onactivate();
-    oncontext(e, null);
-  }}
+  oncontextmenu={(e) => oncontext(e, null)}
   data-drop={pane.isFolder ? "pane" : undefined}
   data-drop-path={pane.isFolder ? pane.path : undefined}
   data-pane={pane.id}
@@ -277,7 +264,7 @@
               style:transform="translate({gridPad + (index % perRow) * CELL_W}px, {Math.floor(index / perRow) * CELL_H + 8}px)"
               onmousedown={(e) => pickRow(index, e)}
               ondblclick={() => pane.open(entry)}
-              oncontextmenu={(e) => rowMenu(e, index)}
+              oncontextmenu={(e) => oncontext(e, index)}
               data-drop={dropPath(entry) && "folder"}
               data-drop-path={dropPath(entry)}
               data-spring={dropPath(entry) && ""}
@@ -305,7 +292,7 @@
               style:transform="translateY({index * ROW}px)"
               onmousedown={(e) => pickRow(index, e)}
               ondblclick={() => pane.open(entry)}
-              oncontextmenu={(e) => rowMenu(e, index)}
+              oncontextmenu={(e) => oncontext(e, index)}
               data-drop={dropPath(entry) && "folder"}
               data-drop-path={dropPath(entry)}
               data-spring={dropPath(entry) && ""}

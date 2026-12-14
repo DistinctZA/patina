@@ -17,9 +17,6 @@ export type DragPayload =
 
 export type DropTarget = { zone: string; path: string | null; index: number | null };
 
-/** What a drop would do, worked out by the page as the pointer moves. */
-export type Verdict = { verb: "Copy" | "Move" | "Add"; dest: string | null } | null;
-
 export type DropHandler = (payload: DragPayload, target: DropTarget, mods: { alt: boolean; meta: boolean }) => void;
 
 class DragState {
@@ -37,7 +34,7 @@ class DragState {
   alt = $state(false);
   meta = $state(false);
   /** Null when the drop isn't allowed here. */
-  verdict = $state.raw<Verdict>(null);
+  verdict = $state<string | null>(null);
 }
 
 export const drag = new DragState();
@@ -107,6 +104,7 @@ export function currentTarget(): DropTarget | null {
 export function endDrag() {
   document.body.classList.remove("dragging");
   drag.payload = null;
+  drag.verdict = null;
   drag.over = null;
   drag.overPath = null;
   drag.overIndex = null;
@@ -183,8 +181,9 @@ export function startDrag(e: MouseEvent, make: () => DragPayload | null) {
     modifiers(ev);
   };
 
-  const up = () => {
+  const up = (ev: MouseEvent) => {
     if (started) {
+      modifiers(ev);
       suppressClick = true;
       // Clear it after the click (if any) that follows this mouseup.
       setTimeout(() => (suppressClick = false), 0);

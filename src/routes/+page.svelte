@@ -22,7 +22,7 @@
     Trash,
     X,
   } from "@lucide/svelte";
-  import { api, basename, isApp, parentOf, type Entry, type Settings, type SidebarData, type TransferMode } from "$lib/api";
+  import { api, basename, isApp, mediaOf, parentOf, type Entry, type Settings, type SidebarData, type TransferMode, type TransferPreview } from "$lib/api";
   import BatchRename from "$lib/BatchRename.svelte";
   import ContextMenu, { type MenuItem } from "$lib/ContextMenu.svelte";
   import TransferPanel from "$lib/TransferPanel.svelte";
@@ -34,10 +34,9 @@
     hover,
     setDropHandler,
     setLeaveWindowHandler,
-    type DragPayload,
-    type DropTarget,
-    type Verdict,
+    currentTarget,
   } from "$lib/drag.svelte";
+  import { createDropPlanner, dropLabel } from "$lib/drop";
   import { PaneState, type View } from "$lib/pane-state.svelte";
   import Pane from "$lib/Pane.svelte";
   import Preview from "$lib/Preview.svelte";
@@ -118,15 +117,15 @@
 
   // ── Commands ───────────────────────────────────────────────────────────
 
-  function transfer(kind: "copy" | "move") {
-    const paths = active.targets().map((e) => e.path);
+  function transfer(kind: "copy" | "move", targets = active.targets(), dest = other.isFolder ? other.path : null) {
+    const paths = targets.map((e) => e.path);
     if (!paths.length) return;
-    if (!other.isFolder) return showError("Open a folder in the other pane first.");
-    moveOrCopy(paths, other.path, kind);
+    if (!dest) return showError("Open a folder in the other pane first.");
+    moveOrCopy(paths, dest, kind);
   }
 
-  function trash() {
-    const paths = active.targets().map((e) => e.path);
+  function trash(targets = active.targets()) {
+    const paths = targets.map((e) => e.path);
     if (paths.length) run(() => api.moveToTrash(paths).then(refreshBoth));
   }
 
@@ -141,10 +140,11 @@
    * Copies or moves files into a folder as a job: long ones show progress
    * with a Cancel button, and the rest of the app stays usable meanwhile.
    */
-  function moveOrCopy(paths: string[], dest: string, mode: TransferMode) {
+  function moveOrCopy(paths: string[], dest: string, mode: TransferMode, expected?: TransferPreview) {
     if (!paths.length) return;
+    const verb = mode === "copy" || expected?.moves.length === 0 ? "Copying" : expected?.copies.length ? "Transferring" : "Moving";
     transfers
-      .run(mode === "copy" ? "Copying" : "Moving", (id) => api.transfer(id, paths, dest, mode))
+      .run(verb, (id) => api.transfer(id, paths, dest, mode, expected))
       .then(refreshBoth, jobFailed);
   }
 
@@ -162,20 +162,19 @@
   }
 
   /** Pastes files copied here or in Finder into the active pane; ⌥, or a cut, moves them. */
-  function paste(move = false) {
-    const pane = active;
-    if (!pane.isFolder) return showError("Open a folder to paste into.");
+  function paste(move = false, dest = active.path) {
+    if (!dest || dest.startsWith("tag:")) return showError("Open a folder to paste into.");
     api
       .clipboardPaste()
       .then(({ paths, cut }) => {
         if (!paths.length) return showNote("Nothing to paste");
-        return moveOrCopy(paths, pane.path, move || cut ? "move" : "copy");
+        return moveOrCopy(paths, dest, move || cut ? "move" : "copy");
       })
       .catch(showError);
   }
 
-  function duplicate() {
-    const paths = active.targets().map((e) => e.path);
+  function duplicate(targets = active.targets()) {
+    const paths = targets.map((e) => e.path);
     if (!paths.length) return;
     transfers.run("Duplicating", (id) => api.duplicate(id, paths)).then(refreshBoth, jobFailed);
   }
@@ -216,9 +215,7 @@
   }
 
   /** F2: one item gets a quick rename; several open Batch Rename. */
-  function rename() {
-    const pane = active;
-    const targets = pane.targets();
+  function rename(pane = active, targets = pane.targets()) {
     if (targets.length > 1) {
       batch = { pane, entries: targets, existing: new Set(pane.all.map((e) => e.path.toLowerCase())) };
       return;
@@ -305,8 +302,18 @@
   let typed = "";
   let typedTimer: ReturnType<typeof setTimeout>;
 
-  function quickLook(pane = active) {
-    const targets = pane.targets();
+  function keyboardMenu(pane: PaneState, e: KeyboardEvent) {
+    const root = document.querySelector(`[data-pane="${pane.id}"]`);
+    if (!root) return;
+    const current = pane.current;
+    const useCursor = current && (!pane.selected.size || pane.selected.has(current.path));
+    const index = useCursor ? pane.cursor : pane.entries.findIndex((entry) => pane.selected.has(entry.path));
+    const anchor = root.querySelector(useCursor ? ".cursor" : ".selected") ?? root;
+    const rect = anchor.getBoundingClientRect();
+    openMenu(pane, e, index === -1 ? null : index, rect.left + 20, rect.top + Math.min(rect.height, 50));
+  }
+
+  function quickLook(pane = active, targets = pane.targets()) {
     if (!targets.length) return;
     const cursorPath = pane.current?.path;
     const start = targets.find((entry) => entry.path === cursorPath) ?? targets[0];
@@ -316,7 +323,9 @@
       ? pane.entries.filter((entry) => !entry.isDir || isApp(entry) || entry.path === start.path)
       : targets;
     const paths = items.map((entry) => entry.path);
-    run(() => api.quickLook(paths, paths.indexOf(start.path)));
+    const index = paths.indexOf(start.path);
+    if (index < 0) return showError("This item is no longer in the folder.");
+    run(() => api.quickLook(paths, index));
   }
 
   function onKey(e: KeyboardEvent) {
@@ -345,6 +354,9 @@
 
     const handled = (() => {
       switch (true) {
+        case e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey):
+          if (!e.repeat) keyboardMenu(pane, e);
+          return true;
         case e.key === " " && !cmd && !e.ctrlKey && !e.altKey && !e.shiftKey:
           // Native controls keep their normal Space action. A held key must
           // not reopen the panel when Quick Look closes on Space.
@@ -509,6 +521,14 @@
     saving = saving.then(() => api.writeSettings(next)).catch(showError);
   }
 
+  // Observe pane preferences only. Reading unrelated settings here would
+  // feed each settings write back into this effect.
+  $effect(() => {
+    if (!settingsReady || !left.path || !right.path) return;
+    const session = { active: activeId, left: left.session, right: right.session };
+    untrack(() => saveSettings({ ...settings, session }));
+  });
+
   // Start each edit from the latest saved order, including unplugged drives.
   // Only the first edit of the default list needs to ask macOS for its paths.
   let favoriteEdits: Promise<void> = Promise.resolve();
@@ -608,48 +628,20 @@
 
   // ── Drag and drop ──────────────────────────────────────────────────────
 
-  /** The disk a path is on, when one of the panes is showing that disk. */
-  function deviceOf(path: string): number | null {
-    for (const p of [left, right]) {
-      if (p.isFolder && p.device != null && (path === p.path || path.startsWith(p.path + "/"))) return p.device;
-    }
-    return null;
-  }
-
-  // Fallback when no pane shows the folder: other disks are under /Volumes.
-  const volumeOf = (path: string) => (path.startsWith("/Volumes/") ? path.split("/").slice(0, 3).join("/") : "/");
-
-  const payloadPaths = (p: DragPayload) =>
-    p.kind === "entries" ? p.entries.map((e) => e.path) : p.kind === "files" ? p.paths : [];
-
-  /** What dropping here would do, or null if it isn't allowed. */
-  function judge(p: DragPayload | null, target: DropTarget | null, alt: boolean, meta: boolean): Verdict {
-    if (!p || !target || p.kind === "favorite") return null;
-    // The gap under Favourites adds folders as new favourites.
-    if (target.zone === "favorites" && target.path == null) {
-      // From Finder we only know paths; which are folders is checked on drop.
-      if (p.kind === "files") return { verb: "Add", dest: null };
-      return p.kind === "entries" && p.entries.some((e) => e.isDir && !isApp(e)) ? { verb: "Add", dest: null } : null;
-    }
-    const dest = target.path;
-    const sources = payloadPaths(p);
-    if (!dest || dest.startsWith("tag:") || !sources.length) return null;
-    // Never into itself or a folder inside it.
-    if (sources.some((src) => dest === src || dest.startsWith(src + "/"))) return null;
-    // Already there; ⌥ duplicates instead, as in Finder.
-    if (!alt && sources.every((src) => parentOf(src) === dest)) return null;
-    if (alt) return { verb: "Copy", dest };
-    if (meta) return { verb: "Move", dest };
-    // Like Finder: move within a disk, copy to another one.
-    const from = deviceOf(parentOf(sources[0]));
-    const to = deviceOf(dest);
-    const sameDisk = from != null && to != null ? from === to : volumeOf(sources[0]) === volumeOf(dest);
-    return { verb: sameDisk ? "Move" : "Copy", dest };
-  }
-
+  const planDrop = createDropPlanner();
   $effect(() => {
-    const target = drag.over ? { zone: drag.over, path: drag.overPath, index: drag.overIndex } : null;
-    drag.verdict = judge(drag.payload, target, drag.alt, drag.meta);
+    const drop = planDrop(drag.payload, currentTarget(), drag.alt, drag.meta);
+    if (!drop || drop === "add") {
+      drag.verdict = drop ? "+ Favourites" : null;
+      return;
+    }
+    let current = true;
+    drag.verdict = "Checking…";
+    drop.preview.then(
+      (plan) => { if (current) drag.verdict = dropLabel(plan); },
+      () => { if (current) drag.verdict = null; },
+    );
+    return () => { current = false; };
   });
 
   setDropHandler((payload, target, { alt, meta }) => {
@@ -660,12 +652,12 @@
       }
       return;
     }
-    const verdict = judge(payload, target, alt, meta);
-    if (!verdict) {
+    const drop = planDrop(payload, target, alt, meta);
+    if (!drop) {
       if (target.zone === "favorites" && target.path == null) showError("Only folders can be added to Favourites.");
       return;
     }
-    if (verdict.verb === "Add") {
+    if (drop === "add") {
       if (payload.kind === "entries") {
         const paths = payload.entries.filter((e) => e.isDir && !isApp(e)).map((e) => e.path);
         addFavorites(paths, before);
@@ -674,7 +666,9 @@
       }
       return;
     }
-    moveOrCopy(payloadPaths(payload), verdict.dest!, alt ? "copy" : meta ? "move" : "auto");
+    drop.preview.then((plan) => {
+      if (plan.moves.length || plan.copies.length) moveOrCopy(drop.paths, drop.dest, drop.mode, plan);
+    }).catch(showError);
   });
 
   // Dragging past the window's edge hands the files to macOS, so they can be
@@ -698,46 +692,102 @@
 
   // ── Right-click menus ─────────────────────────────────────────────────
 
-  let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  type Menu = {
+    x: number;
+    y: number;
+    items: MenuItem[];
+    source?: { pane: PaneState; folder: string; targets: Entry[] };
+  };
+  let menu = $state.raw<Menu | null>(null);
 
-  function openMenu(pane: PaneState, e: MouseEvent, index: number | null) {
+  // A refresh may reorder rows while the menu is open. Keep it only
+  // while the original folder and every file still appear in the pane.
+  function dismissStaleMenu() {
+    const source = menu?.source;
+    if (!source) return;
+    const { pane, folder, targets } = source;
+    if (pane.path !== folder) {
+      menu = null;
+      return;
+    }
+    if (!targets.length) return;
+    const missing = new Set(targets.map((entry) => entry.path));
+    for (const entry of pane.entries) {
+      missing.delete(entry.path);
+      if (!missing.size) return;
+    }
+    menu = null;
+  }
+  $effect(dismissStaleMenu);
+
+  function openMenu(
+    pane: PaneState,
+    e: MouseEvent | KeyboardEvent,
+    index: number | null,
+    x = "clientX" in e ? e.clientX : 0,
+    y = "clientY" in e ? e.clientY : 0,
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    // File rows and image previews share the same right-click selection rules.
+    if (index != null) {
+      const entry = pane.entries[index];
+      if (!entry) return;
+      if (!pane.selected.has(entry.path)) pane.moveCursor(index);
+    }
     activeId = pane.id as "left" | "right";
-    menu = { x: e.clientX, y: e.clientY, items: index == null ? spaceMenu(pane) : itemMenu(pane) };
+    const targets = index == null ? [] : pane.targets();
+    menu = {
+      x, y,
+      source: { pane, folder: pane.path, targets },
+      items: index == null ? spaceMenu(pane) : itemMenu(pane, targets),
+    };
   }
 
   /** For the selected files and folders. */
-  function itemMenu(pane: PaneState): MenuItem[] {
-    const targets = pane.targets();
+  function itemMenu(pane: PaneState, targets: Entry[]): MenuItem[] {
+    // A watcher can refresh either pane while this menu is open. Never
+    // substitute the file that happens to occupy the old cursor position.
+    const folder = pane.path;
+    const dest = other.isFolder ? other.path : null;
     const one = targets.length === 1 ? targets[0] : null;
     const folders = targets.filter((t) => t.isDir && !isApp(t));
     const openAll = () => (one ? run(async () => pane.open(one)) : targets.forEach((t) => !t.isDir && api.openPath(t.path)));
     return [
       { label: "Open", shortcut: "⌘↓", action: openAll },
-      { label: "Quick Look", shortcut: "Space", action: () => quickLook(pane) },
+      { label: "Quick Look", shortcut: "Space", action: () => quickLook(pane, targets) },
+      ...(one && mediaOf(one) === "image" ? [{
+        label: "Set Desktop Picture",
+        action: () => run(async () => {
+          await api.setWallpaper(one.path);
+          showNote("Desktop picture updated");
+        }),
+      }] : []),
       { label: "Show in Finder", shortcut: "⌥⌘R", action: () => run(() => api.revealInFinder(targets[0].path)) },
       "separator",
       { label: one ? "Cut" : `Cut ${targets.length} Items`, shortcut: "⌘X", action: () => copyToClipboard(targets, true) },
       { label: one ? "Copy" : `Copy ${targets.length} Items`, shortcut: "⌘C", action: () => copyToClipboard(targets) },
-      { label: "Paste", shortcut: "⌘V", disabled: !pane.isFolder, action: () => paste() },
-      { label: "Duplicate", shortcut: "⌘D", action: duplicate },
+      { label: "Paste", shortcut: "⌘V", disabled: !pane.isFolder, action: () => paste(false, folder) },
+      { label: "Duplicate", shortcut: "⌘D", action: () => duplicate(targets) },
       "separator",
-      { label: "Copy to Other Pane", shortcut: "F5", disabled: !other.isFolder, action: () => transfer("copy") },
-      { label: "Move to Other Pane", shortcut: "F6", disabled: !other.isFolder, action: () => transfer("move") },
+      { label: "Copy to Other Pane", shortcut: "F5", disabled: !dest, action: () => transfer("copy", targets, dest) },
+      { label: "Move to Other Pane", shortcut: "F6", disabled: !dest, action: () => transfer("move", targets, dest) },
       "separator",
-      { label: one ? "Rename…" : `Rename ${targets.length} Items…`, shortcut: "F2", action: rename },
+      { label: one ? "Rename…" : `Rename ${targets.length} Items…`, shortcut: "F2", action: () => rename(pane, targets) },
       { label: "Add to Favourites", disabled: !folders.length, action: () => addFavorites(folders.map((f) => f.path), null) },
       { label: one ? "Copy Path" : "Copy Paths", shortcut: "⌥⌘C", action: () => copyPaths(targets.map((t) => t.path)) },
       "separator",
-      { label: "Move to Bin", shortcut: "⌘⌫", danger: true, action: trash },
+      { label: "Move to Bin", shortcut: "⌘⌫", danger: true, action: () => trash(targets) },
     ];
   }
 
   /** For empty space in a pane. */
   function spaceMenu(pane: PaneState): MenuItem[] {
+    const folder = pane.path;
     return [
       { label: "New Folder", shortcut: "⇧⌘N", disabled: !pane.isFolder, action: newFolder },
-      { label: "Paste", shortcut: "⌘V", disabled: !pane.isFolder, action: () => paste() },
-      { label: "Copy Folder Path", disabled: !pane.isFolder, action: () => copyPaths([pane.path]) },
+      { label: "Paste", shortcut: "⌘V", disabled: !pane.isFolder, action: () => paste(false, folder) },
+      { label: "Copy Folder Path", disabled: !pane.isFolder, action: () => copyPaths([folder]) },
       "separator",
       { heading: "View" },
       ...VIEWS.map((v) => ({
@@ -771,7 +821,7 @@
       timers[payload.pane] = setTimeout(() => {
         // Skip if the user has since moved on, so a refresh of the old folder
         // can't override their navigation.
-        if (pane.loading || pane.path !== payload.path) return;
+        if (pane.path !== payload.path) return;
         pane.refresh().catch(showError);
       }, 150);
     });
@@ -809,17 +859,15 @@
         previewWidth = saved.previewWidth ?? null;
         split = saved.split ?? 0.5;
         toolbar = tidyToolbar(saved.toolbar);
-      })
-      .catch(() => {})
-      .finally(() => {
+        activeId = saved.session?.active === "right" ? "right" : "left";
         settingsReady = true;
-        loadSidebar();
-      });
-    api
-      .homeDir()
-      .then((h) => {
+      })
+      .catch(showError)
+      .finally(() => { void loadSidebar(); });
+    Promise.all([api.homeDir(), favoriteEdits])
+      .then(([h]) => {
         home = h;
-        return Promise.all([left.load(h), right.load(h)]);
+        return Promise.all([left.restore(h, settings.session?.left), right.restore(h, settings.session?.right)]);
       })
       .catch(showError);
 
@@ -829,6 +877,7 @@
       unlistenDrop.then((fn) => fn());
       unlistenDragOut.then((fn) => fn());
       unlistenProgress.then((fn) => fn());
+      for (const timer of [...Object.values(timers), ...Object.values(rememberTimers)]) clearTimeout(timer);
     };
   });
 
@@ -997,6 +1046,7 @@
       onshow={showSection}
       onresetfavorites={resetFavorites}
       onclearrecents={() => saveSettings({ ...settings, recents: [] })}
+      onmenu={(e, items) => (menu = { x: e.clientX, y: e.clientY, items })}
     />
     <Divider
       left={sidebarCss}
@@ -1110,6 +1160,7 @@
         />
         <Preview
           entry={active.current}
+          onimagecontext={(e) => openMenu(active, e, active.cursor)}
           fields={settings.previewFields}
           onfields={(previewFields) => saveSettings({ ...settings, previewFields })}
           onerror={showError}
@@ -1139,7 +1190,7 @@
       {#if p.kind === "entries"}<FileIcon entry={p.entries[0]} size={16} />{/if}
       <span>{label}</span>
       {#if drag.verdict}
-        <em class="verb">{drag.verdict.verb === "Add" ? "+ Favourites" : drag.verdict.verb}</em>
+        <em class="verb">{drag.verdict}</em>
       {/if}
     </div>
   {/if}
@@ -1151,7 +1202,9 @@
   {/if}
 
   {#if menu}
-    <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
+    {#key menu}
+      <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
+    {/key}
   {/if}
 
   {#if toast}

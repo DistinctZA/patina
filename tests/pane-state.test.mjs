@@ -22,7 +22,9 @@ const paneCode = compileModule(transpile(read("src/lib/pane-state.svelte.ts")), 
   filename: "pane-state.svelte.js", generate: "client",
 }).js.code;
 writeFileSync(join(scratch, "pane.mjs"), resolvePackages(paneCode).replace('"./api"', '"./api.mjs"'));
-const { api, isApp } = await import(pathToFileURL(join(scratch, "api.mjs")));
+writeFileSync(join(scratch, "drop.mjs"), transpile(read("src/lib/drop.ts")).replace('"./api"', '"./api.mjs"'));
+const { api, isApp, mediaOf, formatImageInfo } = await import(pathToFileURL(join(scratch, "api.mjs")));
+const { createDropPlanner, dropLabel } = await import(pathToFileURL(join(scratch, "drop.mjs")));
 const { PaneState } = await import(pathToFileURL(join(scratch, "pane.mjs")));
 api.watchDir = async () => {};
 
@@ -49,6 +51,36 @@ const deferred = () => {
 };
 const missing = "The item couldn't be found; it may have been moved or deleted";
 
+test("image info shows the original pixel size and a reduced ratio", () => {
+  assert.deepEqual(formatImageInfo(5120, 1440), { dimensions: "5120 × 1440 px", ratio: "32:9" });
+  assert.deepEqual(formatImageInfo(900, 1600), { dimensions: "900 × 1600 px", ratio: "9:16" });
+  assert.equal(formatImageInfo(0, 0), null);
+});
+
+test("hover and drop share the mixed-volume plan, independent of selection order", async () => {
+  const planner = createDropPlanner();
+  const target = { zone: "folder", path: "/dest", index: null };
+  const external = "/Volumes/USB/photo", local = "/Pictures/scan";
+  const calls = [];
+  api.previewTransfer = async (paths, destination, mode) => {
+    calls.push({ paths, destination, mode });
+    if (mode === "copy") return { moves: [], copies: paths, destination };
+    if (mode === "move") return { moves: paths, copies: [], destination };
+    return { moves: [local], copies: [external], destination };
+  };
+  for (const paths of [[local, external], [external, local]]) {
+    const payload = { kind: "files", paths };
+    const hover = planner(payload, target, false, false);
+    assert.equal(planner(payload, target, false, false), hover);
+    assert.equal(dropLabel(await hover.preview), "Move 1, copy 1");
+    assert.equal(dropLabel(await planner(payload, target, true, false).preview), "Copy");
+    assert.equal(dropLabel(await planner(payload, target, false, true).preview), "Move");
+  }
+  assert.deepEqual(calls.map(c => c.mode), ["auto", "copy", "move", "auto", "copy", "move"]);
+  assert.equal(dropLabel({ moves: [], copies: [] }), null);
+  assert.equal(planner({ kind: "entries", entries: [entry("photo")] }, { ...target, path: "/fixture" }, false, false), null);
+});
+
 // Exercise the actual page shortcut and selection-to-IPC path. DOM stand-ins
 // distinguish editable fields and native controls from the file pane.
 class Element {
@@ -68,6 +100,48 @@ const pageFunction = (name) => {
   assert.ok(fn, `page contains ${name}`);
   return transpile(fn.getText(parsed));
 };
+
+// Use the actual menu builder and error handling, stopping at the native command.
+function desktopPicture(pane, index, setWallpaper = assert.fail, showNote = assert.fail, showError = assert.fail) {
+  const open = new Function("pane", "index", "api", "isApp", "mediaOf", "showNote", "showError", `
+    let activeId, menu, busy;
+    const other = { isFolder: true }, duplicate = () => {}, rename = () => {}, trash = () => {};
+    const event = { preventDefault() {}, stopPropagation() {} };
+    ${["run", "itemMenu", "openMenu"].map(pageFunction).join("\n")}
+    openMenu(pane, event, index);
+    return menu?.items.find(item => item.label === "Set Desktop Picture");
+  `);
+  return open(pane, index, { setWallpaper }, isApp, mediaOf, showNote, showError);
+}
+
+test("Set Desktop Picture is available only for one image and uses the right-clicked path", async () => {
+  const pane = new PaneState("right");
+  pane.all = [entry("notes.txt"), { ...entry("folder.jpg"), isDir: true }, entry("海 #1.HEIC"), entry("sky.png")];
+  assert.equal(desktopPicture(pane, 0), undefined);
+  assert.equal(desktopPicture(pane, 1), undefined);
+  pane.moveCursor(2);
+  pane.moveCursor(3, true);
+  assert.equal(desktopPicture(pane, 2), undefined);
+  assert.equal(pane.selected.size, 2);
+
+  const calls = [], notes = [];
+  pane.moveCursor(0);
+  const item = desktopPicture(pane, 2, async path => calls.push(path), note => notes.push(note));
+  assert.deepEqual(pane.targets(), [pane.all[2]]);
+  pane.moveCursor(3); // Even if the cursor changes, the command still refers to the original image.
+  await item.action();
+  assert.deepEqual(calls, ["/fixture/海 #1.HEIC"]);
+  assert.deepEqual(notes, ["Desktop picture updated"]);
+});
+
+test("Set Desktop Picture reports native errors without a success notice", async () => {
+  const pane = new PaneState("left");
+  pane.all = [entry("broken.png")];
+  const errors = [];
+  const item = desktopPicture(pane, 0, async () => { throw missing; }, assert.fail, err => errors.push(err));
+  await item.action();
+  assert.deepEqual(errors, [missing]);
+});
 
 const favoriteCommands = new Function("settings", "api", "showError", `
   let sidebarData = null, sidebarRequest = 0, settingsReady = true;
@@ -137,6 +211,76 @@ test("Paste honors the native cut flag and the explicit Move command", async () 
   await Promise.resolve();
   assert.deepEqual(written, [[["/fixture/notes"], true]]);
   assert.deepEqual(modes, ["copy", "move", "move"]);
+});
+
+test("a delayed cut-paste stays in its original destination after navigation", async () => {
+  const clipboard = deferred(), calls = [];
+  const pane = { path: "/first", isFolder: true };
+  const paste = new Function("active", "api", "moveOrCopy", "showError", `
+    ${pageFunction("paste")}
+    return paste;
+  `)(pane, { clipboardPaste: () => clipboard.promise }, (...args) => calls.push(args), assert.fail);
+  paste();
+  pane.path = "/other";
+  clipboard.resolve({ paths: ["/fixture/doc"], cut: true });
+  await clipboard.promise;
+  assert.deepEqual(calls, [[["/fixture/doc"], "/first", "move"]]);
+});
+
+test("restoration preserves independent views and falls back only for an offline pane", async () => {
+  const a = new PaneState("left"), b = new PaneState("right");
+  const left = { path: "/Pictures", view: "gallery", sortBy: "modified", desc: true, showHidden: true };
+  const right = { path: "/Volumes/Offline", view: "columns", sortBy: "size", desc: false, showHidden: false };
+  const requests = [];
+  api.listDir = async (...args) => {
+    requests.push(args);
+    if (args[0] === right.path) throw missing;
+    return listing(args[0]);
+  };
+  await Promise.all([a.restore("/home", left), b.restore("/home", right)]);
+  assert.deepEqual(a.session, left);
+  assert.deepEqual(b.session, { ...right, path: "/home" });
+  assert.deepEqual(requests, [["/Pictures", true, "modified", true], ["/Volumes/Offline", false, "size", false],
+    ["/home", false, "size", false]]);
+  assert.equal(b.canGoBack, false);
+});
+
+test("first launch and invalid saved preferences open Home with defaults", async () => {
+  api.listDir = async path => listing(path);
+  for (const saved of [undefined, { path: "bad", view: "unknown", sortBy: "invalid", showHidden: "no" }]) {
+    const pane = new PaneState("left");
+    await pane.restore("/home", saved);
+    assert.deepEqual(pane.session, { path: "/home", view: "list", sortBy: "name", desc: false, showHidden: false });
+  }
+});
+
+test("changes during a slow refresh trigger one follow-up for the same folder", async () => {
+  const pane = new PaneState("right");
+  pane.path = "/slow";
+  const first = deferred(), second = deferred();
+  let calls = 0;
+  api.listDir = () => ++calls === 1 ? first.promise : second.promise;
+  const loading = pane.refresh();
+  await pane.refresh();
+  await pane.refresh();
+  first.resolve(listing("/slow"));
+  await loading;
+  assert.equal(calls, 2);
+  second.resolve(listing("/slow", [entry("new")]));
+  await second.promise;
+  assert.equal(pane.current.name, "new");
+});
+
+test("a pending refresh for the previous folder does not re-read a new destination", async () => {
+  const pane = new PaneState("right");
+  pane.path = "/old";
+  const next = deferred(), paths = [];
+  api.listDir = path => { paths.push(path); return next.promise; };
+  const loading = pane.load("/new");
+  await pane.refresh();
+  next.resolve(listing("/new"));
+  await loading;
+  assert.deepEqual(paths, ["/new"]);
 });
 
 const keyboard = new Function("active", "api", "run", "HTMLElement", "HTMLInputElement", "isApp", `

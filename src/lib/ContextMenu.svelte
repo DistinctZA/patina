@@ -7,6 +7,7 @@
 
 <script lang="ts">
   import { Check } from "@lucide/svelte";
+  import { onMount } from "svelte";
 
   let { x, y, items, onclose }: { x: number; y: number; items: MenuItem[]; onclose: () => void } = $props();
 
@@ -24,6 +25,43 @@
 
   const hasTicks = $derived(items.some((i) => typeof i === "object" && "checked" in i));
 
+  // Keep focus inside the popup. A menu with no enabled commands (e.g.
+  // Reset Toolbar on the default layout) still needs to handle Escape.
+  function focusMenu() {
+    const previous = document.activeElement;
+    const root = menu!;
+    (root.querySelector<HTMLButtonElement>("button:enabled") ?? root).focus({ preventScroll: true });
+    return () => {
+      // Don't take focus back from a new dialog or an outside click.
+      if (document.activeElement !== document.body && !root.contains(document.activeElement)) return;
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+    };
+  }
+  onMount(focusMenu);
+
+  function navigate(e: KeyboardEvent) {
+    if (!menu || e.isComposing) return;
+    if (e.key === "Escape" || e.key === "Tab") {
+      e.preventDefault();
+      onclose();
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (!e.repeat && e.target instanceof HTMLButtonElement) e.target.click();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    e.preventDefault();
+    const buttons = Array.from(menu.querySelectorAll<HTMLButtonElement>("button:enabled"));
+    if (!buttons.length) return;
+    const i = buttons.findIndex((button) => button === document.activeElement);
+    if (e.key === "Home") buttons[0].focus();
+    else if (e.key === "End") buttons[buttons.length - 1].focus();
+    else if (e.key === "ArrowUp") buttons[i <= 0 ? buttons.length - 1 : i - 1].focus();
+    else buttons[(i + 1) % buttons.length].focus();
+  }
+
   function choose(item: Extract<MenuItem, { label: string }>) {
     if (item.disabled) return;
     onclose();
@@ -33,11 +71,10 @@
 
 <svelte:window
   onmousedown={(e) => !menu?.contains(e.target as Node) && onclose()}
-  onkeydown={(e) => e.key === "Escape" && (e.stopPropagation(), onclose())}
   onblur={onclose}
 />
 
-<div class="menu" role="menu" bind:this={menu} style:left="{left}px" style:top="{top}px">
+<div class="menu" role="menu" tabindex="-1" onkeydown={navigate} bind:this={menu} style:left="{left}px" style:top="{top}px">
   {#each items as item, i (i)}
     {#if item === "separator"}
       <hr />
@@ -49,6 +86,8 @@
         aria-checked={"checked" in item ? item.checked : undefined}
         class:danger={item.danger}
         disabled={item.disabled}
+        tabindex="-1"
+        onpointermove={(e) => e.currentTarget.focus({ preventScroll: true })}
         onclick={() => choose(item)}
       >
         {#if hasTicks}<span class="tick">{#if item.checked}<Check size={13} />{/if}</span>{/if}
@@ -64,6 +103,8 @@
     position: fixed;
     z-index: 70;
     min-width: 210px;
+    max-height: calc(100vh - 12px);
+    overflow-y: auto;
     padding: 5px;
     border-radius: 9px;
     background: var(--panel);
@@ -86,14 +127,14 @@
     font-size: 13px;
     text-align: left;
   }
-  button:hover:not(:disabled) {
+  button:focus {
     background: var(--blue);
     color: #fff;
   }
-  button:hover:not(:disabled) kbd {
+  button:focus kbd {
     color: rgba(255, 255, 255, 0.8);
   }
-  button.danger:hover:not(:disabled) {
+  button.danger:focus {
     background: #c9483a;
   }
   button:disabled {

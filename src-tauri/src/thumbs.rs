@@ -116,7 +116,7 @@ pub fn prune(cache_dir: &Path) {
 
     let mut total: u64 = kept.iter().map(|(_, size, _)| size).sum();
     if total > MAX_CACHE_BYTES {
-        kept.sort_by(|a, b| b.2.cmp(&a.2)); // oldest first
+        kept.sort_by_key(|entry| std::cmp::Reverse(entry.2)); // oldest first
         for (path, size, _) in kept {
             if total <= PRUNED_CACHE_BYTES {
                 break;

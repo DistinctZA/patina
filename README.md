@@ -39,11 +39,13 @@ To update, run `brew update` followed by `brew upgrade distinctza/tap/patina`.
 
 ## Features
 
-- **Two panes** with drag and drop, cut, copy and paste, including Finder support.
+- **Two panes** with drag and drop, cut, copy and paste, including Finder support. Patina restores both folders, their views and sort orders, and the active pane on launch.
 - **Four views:** Icons, List, Columns and Gallery, with resizable panels.
-- **Quick previews** for images, video, audio, text and code, plus native Quick Look for files and documents.
+- **Quick previews** for images, video, audio, text and code, plus native Quick Look for files and documents. Image info includes dimensions and aspect ratio.
+- **Desktop pictures** — right-click a single image or its preview and choose **Set Desktop Picture** to change the wallpaper on the display showing Patina.
 - **Batch rename** with a live preview of your changes.
-- **File transfers** with progress, cancellation and automatic names for conflicts. Deleted files go to the Bin.
+- **File transfers** with progress, cancellation and automatic names for top-level conflicts. Drag a selection from different drives to see how many files will move or copy. If two names inside a folder collide on another drive, Patina stops and keeps the originals.
+- **Keyboard menus** open with Shift+F10. Use the arrow keys to navigate, Return to choose and Escape to close.
 - **A useful sidebar** for drives, favourites, recent folders and Finder tags.
 
 <div align="center">

@@ -4,6 +4,8 @@ mod pasteboard;
 mod quick_look;
 mod thumbs;
 mod transfer;
+#[cfg(target_os = "macos")]
+mod wallpaper;
 
 use fs_ops::{Details, Listing, Sidebar, SortBy, TextPreview};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -175,6 +177,48 @@ async fn run_job(
     result
 }
 
+/// Match the exact paths as well as the counts. A remounted disk mustn't
+/// silently turn a copy into a move between hovering and dropping.
+#[derive(serde::Deserialize, Serialize, Debug, PartialEq, Eq)]
+struct TransferPreview {
+    destination: Option<PathBuf>,
+    moves: Vec<PathBuf>,
+    copies: Vec<PathBuf>,
+}
+
+impl TransferPreview {
+    fn from_plan(plan: &[(PathBuf, PathBuf, transfer::Action)]) -> Self {
+        let mut preview = Self {
+            destination: plan.first().map(|(_, dest, _)| dest.clone()),
+            moves: Vec::new(),
+            copies: Vec::new(),
+        };
+        for (src, _, action) in plan {
+            match action {
+                transfer::Action::Copy => preview.copies.push(src.clone()),
+                transfer::Action::Rename | transfer::Action::CopyThenDelete => preview.moves.push(src.clone()),
+            }
+        }
+        preview
+    }
+
+    fn validate(&self, plan: &[(PathBuf, PathBuf, transfer::Action)]) -> std::io::Result<()> {
+        if Self::from_plan(plan) != *self {
+            return Err(std::io::Error::other("The transfer changed. Check the destination and drag again."));
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn preview_transfer(sources: Vec<String>, dest: String, mode: String) -> Result<TransferPreview, String> {
+    blocking(move || {
+        let plan = transfer::plan_transfer(&to_paths(sources), Path::new(&dest), transfer::Mode::parse(&mode))?;
+        Ok(TransferPreview::from_plan(&plan))
+    })
+    .await
+}
+
 /// Copies or moves files into `dest`. `mode` is "copy", "move", or "auto"
 /// (move within a disk, copy to another one, like dragging in Finder).
 #[tauri::command]
@@ -185,9 +229,20 @@ async fn transfer(
     sources: Vec<String>,
     dest: String,
     mode: String,
+    expected: Option<TransferPreview>,
 ) -> Result<(), String> {
     let mode = transfer::Mode::parse(&mode);
-    run_job(app, jobs, id, move |t| transfer::transfer(&to_paths(sources), Path::new(&dest), mode, t)).await
+    run_job(app, jobs, id, move |t| {
+        let sources = to_paths(sources);
+        let dest = Path::new(&dest);
+        let Some(expected) = expected else {
+            return transfer::transfer(&sources, dest, mode, t);
+        };
+        let plan = transfer::plan_transfer(&sources, dest, mode)?;
+        expected.validate(&plan)?;
+        transfer::run(plan, t)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -317,6 +372,28 @@ fn reveal_in_finder(app: AppHandle, path: String) -> Result<(), String> {
     app.opener().reveal_item_in_dir(path).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn set_wallpaper(window: tauri::Window, path: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        // A large photo or a file on a network drive can take time to read.
+        let url = blocking(move || wallpaper::image_url(&path)).await?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        window
+            .clone()
+            .run_on_main_thread(move || {
+                let _ = tx.send(wallpaper::set(&window, &url));
+            })
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(|_| "Couldn't set the desktop picture")?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, path);
+        Err("Desktop pictures are only available on macOS".into())
+    }
+}
+
 /// Watches the folder a pane shows and emits `dir-changed` when anything in it
 /// changes, so the pane refreshes without the user pressing anything.
 #[tauri::command]
@@ -333,21 +410,6 @@ fn watch_dir(app: AppHandle, watchers: State<Watchers>, pane: String, path: Stri
         .map_err(|e| e.to_string())?;
     watchers.0.lock().unwrap().insert(pane, watcher);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::describe;
-    use std::io::{Error, ErrorKind};
-
-    #[test]
-    fn common_errors_read_plainly() {
-        // ENOSPC, as a full disk reports it.
-        assert_eq!(describe(&Error::from_raw_os_error(28)), "There isn't enough space on the destination disk");
-        assert!(describe(&Error::from_raw_os_error(2)).starts_with("The item couldn't be found"));
-        // Patina's own messages are kept.
-        assert_eq!(describe(&Error::new(ErrorKind::AlreadyExists, "\"a\" already exists")), "\"a\" already exists");
-    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -384,6 +446,7 @@ pub fn run() {
             details,
             read_text,
             thumbnail,
+            preview_transfer,
             transfer,
             duplicate,
             clipboard_copy,
@@ -398,8 +461,46 @@ pub fn run() {
             move_to_trash,
             open_path,
             reveal_in_finder,
+            set_wallpaper,
             watch_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{describe, transfer::Action, TransferPreview};
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn drag_preview_checks_each_file_and_resolved_destination_before_running() {
+        let mut plan = [
+            ("/Volumes/USB/photo".into(), "/dest".into(), Action::Copy),
+            ("/Pictures/scan".into(), "/dest".into(), Action::Rename),
+        ];
+        let preview = TransferPreview::from_plan(&plan);
+        assert_eq!(preview.copies[0].to_str(), Some("/Volumes/USB/photo"));
+        assert_eq!(preview.moves[0].to_str(), Some("/Pictures/scan"));
+        preview.validate(&plan).unwrap();
+        // Same counts, different files.
+        plan[0].2 = Action::CopyThenDelete;
+        plan[1].2 = Action::Copy;
+        assert!(preview.validate(&plan).is_err());
+        plan[0].2 = Action::Copy;
+        plan[1].2 = Action::Rename;
+        for (_, dest, _) in &mut plan {
+            *dest = "/changed".into();
+        }
+        assert!(preview.validate(&plan).is_err());
+    }
+
+    #[test]
+    fn common_errors_read_plainly() {
+        // ENOSPC, as a full disk reports it.
+        assert_eq!(describe(&Error::from_raw_os_error(28)), "There isn't enough space on the destination disk");
+        assert!(describe(&Error::from_raw_os_error(2)).starts_with("The item couldn't be found"));
+        // Patina's own messages are kept.
+        assert_eq!(describe(&Error::new(ErrorKind::AlreadyExists, "\"a\" already exists")), "\"a\" already exists");
+    }
 }

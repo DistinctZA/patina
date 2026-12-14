@@ -3,6 +3,8 @@
   export const INFO_FIELDS = [
     { id: "kind", label: "Kind" },
     { id: "size", label: "Size" },
+    { id: "dimensions", label: "Dimensions" },
+    { id: "ratio", label: "Aspect ratio" },
     { id: "items", label: "Items in folder" },
     { id: "where", label: "Where" },
     { id: "modified", label: "Modified" },
@@ -17,7 +19,9 @@
 
   export type InfoField = (typeof INFO_FIELDS)[number]["id"];
 
-  export const DEFAULT_INFO_FIELDS: InfoField[] = ["kind", "size", "items", "where", "modified", "created", "tags"];
+  export const DEFAULT_INFO_FIELDS: InfoField[] = [
+    "kind", "size", "dimensions", "ratio", "items", "where", "modified", "created", "tags",
+  ];
 </script>
 
 <script lang="ts">
@@ -31,6 +35,7 @@
     isApp,
     fileUrl,
     formatDate,
+    formatImageInfo,
     formatSize,
     kindOf,
     mediaOf,
@@ -45,11 +50,13 @@
 
   let {
     entry,
+    onimagecontext,
     fields,
     onfields,
     onerror,
   }: {
     entry: Entry | undefined;
+    onimagecontext: (e: MouseEvent) => void;
     /** The fields the user chose, or undefined for the defaults. */
     fields: string[] | undefined;
     onfields: (fields: InfoField[]) => void;
@@ -59,6 +66,7 @@
   let details = $state<Details | null>(null);
   let text = $state<TextPreview | null>(null);
   let thumb = $state<string | null>(null);
+  let imageInfo = $state<ReturnType<typeof formatImageInfo>>(null);
   let imageFailed = $state(false);
   let choosing = $state(false);
 
@@ -73,6 +81,7 @@
     details = null;
     text = null;
     thumb = null;
+    imageInfo = null;
     imageFailed = false;
     if (!e) return;
     let alive = true;
@@ -101,10 +110,23 @@
     return () => (alive = false);
   });
 
-  function imageError() {
+  function imageLoaded(event: Event) {
+    // WebKit applies EXIF orientation. Only measure the original, never the
+    // scaled Quick Look fallback or a previous selection's detached image.
+    const image = event.currentTarget;
+    if (image instanceof HTMLImageElement && image.isConnected) {
+      imageInfo = formatImageInfo(image.naturalWidth, image.naturalHeight);
+    }
+  }
+
+  function imageError(event: Event) {
+    if (!(event.currentTarget instanceof HTMLImageElement && event.currentTarget.isConnected)) return;
     // WebKit can't decode a few formats (e.g. some TIFFs); Quick Look can.
     imageFailed = true;
-    if (entry) thumbnailUrl(entry, 640).then((u) => (thumb = u));
+    const requested = key;
+    if (entry) thumbnailUrl(entry, 640).then((u) => {
+      if (key === requested) thumb = u;
+    });
   }
 
   function symbolic(mode: number) {
@@ -137,6 +159,12 @@
           break;
         case "size":
           if (!e.isDir) add(label, `${formatSize(e.size)} (${e.size.toLocaleString()} bytes)`);
+          break;
+        case "dimensions":
+          add(label, imageInfo?.dimensions);
+          break;
+        case "ratio":
+          add(label, imageInfo?.ratio);
           break;
         case "items":
           if (e.isDir && !isApp(e) && d?.items != null) add("Items", d.items.toLocaleString());
@@ -180,7 +208,17 @@
   {#if entry}
     <div class="stage">
       {#if media === "image" && !imageFailed}
-        <img class="media" src={fileUrl(entry.path)} alt={entry.name} onerror={imageError} draggable="false" />
+        {#key key}
+          <img
+            class="media"
+            src={`${fileUrl(entry.path)}?v=${entry.modified}-${entry.size}`}
+            alt={entry.name}
+            onload={imageLoaded}
+            onerror={imageError}
+            oncontextmenu={onimagecontext}
+            draggable="false"
+          />
+        {/key}
       {:else if media === "video"}
         <MediaPlayer src={fileUrl(entry.path)} kind="video" />
       {:else if media === "audio"}
@@ -191,7 +229,7 @@
       {:else if text}
         <pre class="text">{text.text}{text.truncated ? "\n…" : ""}</pre>
       {:else if thumb}
-        <img class="media" src={thumb} alt={entry.name} draggable="false" />
+        <img class="media" src={thumb} alt={entry.name} oncontextmenu={media === "image" ? onimagecontext : undefined} draggable="false" />
       {:else}
         <FileIcon {entry} size={112} />
       {/if}

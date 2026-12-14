@@ -26,8 +26,11 @@ export type Listing = {
 
 /** "auto" moves within a disk and copies to another one, like Finder. */
 export type TransferMode = "copy" | "move" | "auto";
+export type TransferPreview = { destination: string | null; moves: string[]; copies: string[] };
 
 export type SortBy = "name" | "size" | "modified" | "kind";
+export type View = "grid" | "list" | "columns" | "gallery";
+export type PaneSession = { path: string; view: View; sortBy: SortBy; desc: boolean; showHidden: boolean };
 
 export type Place = { name: string; path: string; icon: string };
 export type Volume = {
@@ -55,6 +58,7 @@ export type TextPreview = { text: string; truncated: boolean };
 
 /** Saved between launches, in ~/Library/Application Support/com.distinctza.patina. */
 export type Settings = {
+  session?: { active: "left" | "right"; left: PaneSession; right: PaneSession };
   /** The user's Favourites, in order; absent means the default set. */
   favorites?: string[];
   /** Sidebar sections the user has folded away. */
@@ -86,9 +90,11 @@ export const api = {
   details: (path: string) => invoke<Details>("details", { path }),
   readText: (path: string) => invoke<TextPreview | null>("read_text", { path }),
   thumbnail: (path: string, size: number) => invoke<string | null>("thumbnail", { path, size }),
+  previewTransfer: (sources: string[], dest: string, mode: TransferMode) =>
+    invoke<TransferPreview>("preview_transfer", { sources, dest, mode }),
   /** `id` names the job, for its progress events and for cancelling it. */
-  transfer: (id: string, sources: string[], dest: string, mode: TransferMode) =>
-    invoke<void>("transfer", { id, sources, dest, mode }),
+  transfer: (id: string, sources: string[], dest: string, mode: TransferMode, expected?: TransferPreview) =>
+    invoke<void>("transfer", { id, sources, dest, mode, expected }),
   duplicate: (id: string, paths: string[]) => invoke<void>("duplicate", { id, paths }),
   cancelTransfer: (id: string) => invoke<void>("cancel_transfer", { id }),
   /** Renames several items at once; pairs of [path, new name]. */
@@ -105,6 +111,7 @@ export const api = {
   moveToTrash: (paths: string[]) => invoke<void>("move_to_trash", { paths }),
   openPath: (path: string) => invoke<void>("open_path", { path }),
   quickLook: (paths: string[], index = 0) => invoke<void>("quick_look", { paths, index }),
+  setWallpaper: (path: string) => invoke<void>("set_wallpaper", { path }),
   revealInFinder: (path: string) => invoke<void>("reveal_in_finder", { path }),
   watchDir: (pane: string, path: string) => invoke<void>("watch_dir", { pane, path }),
 };
@@ -216,6 +223,14 @@ export function wantsThumbnail(entry: Entry): boolean {
 /** Changes when the file itself changes, not when its folder is re-listed. */
 export function entryKey(entry: Entry): string {
   return `${entry.path}|${entry.modified}|${entry.size}`;
+}
+
+/** Pixel dimensions and the exact width-to-height ratio in lowest terms. */
+export function formatImageInfo(width: number, height: number) {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) return null;
+  let a = width, b = height;
+  while (b) [a, b] = [b, a % b];
+  return { dimensions: `${width} × ${height} px`, ratio: `${width / a}:${height / a}` };
 }
 
 /** Sizes in decimal units, like Finder. */

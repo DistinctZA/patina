@@ -93,15 +93,16 @@
    * item selected; a folder then shows its contents in the peek column.
    */
   function pickIn(dir: string, entry: Entry, e: MouseEvent) {
+    if (e.button !== 0 || e.ctrlKey) return;
     pane.load(dir, { focus: entry.path }).then(() => pane.moveCursor(pane.cursor));
     startDrag(e, () => ({ kind: "entries", entries: [entry] }));
   }
 
   /** Right-click in another column: go there with the item selected, then show the menu. */
   function menuIn(dir: string, entry: Entry, e: MouseEvent) {
-    pane.load(dir, { focus: entry.path }).then(() => {
-      pane.moveCursor(pane.cursor);
-      oncontext(e, pane.cursor);
+    pane.load(dir, { focus: entry.path }).then((loaded) => {
+      // A superseded load or a removed file mustn't open a different item's menu.
+      if (loaded && pane.current?.path === entry.path) oncontext(e, pane.cursor);
     });
   }
 
@@ -131,10 +132,7 @@
       startDrag(e, () => ({ kind: "entries", entries: pane.targets() }));
     }}
     onrowdbl={(entry) => pane.open(entry)}
-    onrowmenu={(i, e) => {
-      if (!pane.selected.has(pane.entries[i].path)) pane.moveCursor(i);
-      oncontext(e, i);
-    }}
+    onrowmenu={(i, e) => oncontext(e, i)}
   />
 
   {#if peek}
@@ -147,7 +145,7 @@
       onrowmenu={(i, e) => menuIn(dir, peek!.entries[i], e)}
     />
   {:else if current && (!current.isDir || isApp(current))}
-    <div class="file">
+    <div class="file" role="presentation" oncontextmenu={(e) => oncontext(e, pane.cursor)}>
       <FileIcon entry={current} size={128} thumbnail />
       <strong title={current.name}>{current.name}</strong>
       <span>{kindOf(current)}{#if !current.isDir} · {formatSize(current.size)}{/if}</span>

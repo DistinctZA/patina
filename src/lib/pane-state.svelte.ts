@@ -1,7 +1,7 @@
 // State for one file pane: the folder it shows, the cursor and the selection.
-import { api, basename, isApp, parentOf, type Entry, type SortBy } from "./api";
+import { api, basename, isApp, parentOf, type Entry, type PaneSession, type SortBy, type View } from "./api";
 
-export type View = "grid" | "list" | "columns" | "gallery";
+export type { View } from "./api";
 
 /** Locations starting with this show every file carrying a Finder tag. */
 const TAG_PREFIX = "tag:";
@@ -41,12 +41,38 @@ export class PaneState {
   /** The folder the Rust side is watching for this pane. */
   private watched = "";
   /** A refresh asked for during a load; it runs once the load is done. */
-  private refreshPending = false;
+  private refreshPending: string | null = null;
   private back = $state<string[]>([]);
   private forward = $state<string[]>([]);
 
   constructor(id: string) {
     this.id = id;
+  }
+
+  get session(): PaneSession {
+    const { path, view, sortBy, desc, showHidden } = this;
+    return { path, view, sortBy, desc, showHidden };
+  }
+
+  /** Reopen each pane independently. A disconnected drive falls back to Home. */
+  async restore(home: string, saved?: PaneSession) {
+    if (this.path || this.loading) return;
+    if (saved) {
+      if (["grid", "list", "columns", "gallery"].includes(saved.view)) this.view = saved.view;
+      if (["name", "size", "modified", "kind"].includes(saved.sortBy)) this.sortBy = saved.sortBy;
+      this.desc = saved.desc === true;
+      this.showHidden = saved.showHidden === true;
+    }
+    const path = saved?.path;
+    if (typeof path === "string" && path !== home && (path.startsWith("/") || /^tag:.+/.test(path))) {
+      try {
+        await this.load(path);
+        return;
+      } catch {
+        // A superseded load resolves to false instead, so navigation always wins.
+      }
+    }
+    await this.load(home);
   }
 
   get current(): Entry | undefined {
@@ -125,9 +151,12 @@ export class PaneState {
     } finally {
       if (id === this.loadId) {
         this.loading = false;
-        if (this.refreshPending) {
-          this.refreshPending = false;
-          queueMicrotask(() => this.refresh().catch(() => {}));
+        const pending = this.refreshPending;
+        this.refreshPending = null;
+        if (pending && pending === this.path) {
+          queueMicrotask(() => {
+            if (id === this.loadId) this.refresh().catch(() => {});
+          });
         }
       }
     }
@@ -141,7 +170,7 @@ export class PaneState {
    */
   async refresh(): Promise<void> {
     if (this.loading) {
-      this.refreshPending = true;
+      this.refreshPending = this.path;
       return;
     }
     const request = this.load(this.path, { keep: true });
