@@ -41,6 +41,7 @@ To update, run `brew update` followed by `brew upgrade distinctza/tap/patina`.
 
 - **Two panes** with drag and drop, cut, copy and paste, including Finder support. Patina restores both folders, their views and sort orders, and the active pane on launch.
 - **Four views:** Icons, List, Columns and Gallery, with resizable panels.
+- **Drag to select** in any view. Start in empty space or beside a filename, then drag across items. Hold ⌘ or ⇧ to add to the selection, or press Escape to cancel. Drag an icon or filename to move files.
 - **Quick previews** for images, video, audio, text and code, plus native Quick Look for files and documents. Image info includes dimensions and aspect ratio.
 - **Desktop pictures** — right-click a single image or its preview and choose **Set Desktop Picture** to change the wallpaper on the display showing Patina.
 - **Batch rename** with a live preview of your changes.

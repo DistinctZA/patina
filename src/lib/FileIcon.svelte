@@ -29,12 +29,12 @@
 </script>
 
 {#if url}
-  <img class="thumb" src={url} alt="" draggable="false" style:max-width="{size}px" style:max-height="{size}px" />
+  <img data-file-handle class="thumb" src={url} alt="" draggable="false" style:max-width="{size}px" style:max-height="{size}px" />
 {:else if isApp(entry)}
   <!-- Holds the space while the app's own icon loads. -->
-  <span class="blank" style:width="{size}px" style:height="{size}px"></span>
+  <span data-file-handle class="blank" style:width="{size}px" style:height="{size}px"></span>
 {:else}
-  <span class="icon" style:width="{size}px" style:height="{size}px">
+  <span data-file-handle class="icon" style:width="{size}px" style:height="{size}px">
     <img src={materialIcon(entry)} alt="" draggable="false" width={iconSize} height={iconSize} />
   </span>
 {/if}

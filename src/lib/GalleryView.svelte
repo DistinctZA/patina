@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fileUrl, formatDate, formatSize, kindOf, mediaOf } from "./api";
-  import { startDrag } from "./drag.svelte";
+  import Marquee from "./Marquee.svelte";
   import FileIcon from "./FileIcon.svelte";
   import type { PaneState } from "./pane-state.svelte";
 
@@ -72,23 +72,27 @@
     onscroll={() => (scrollLeft = strip!.scrollLeft)}
   >
     <div class="spacer" style:width="{pane.entries.length * CELL + 16}px">
+      <Marquee
+        {pane}
+        viewport={strip}
+        entries={pane.entries}
+        path={pane.path}
+        layout={{ kind: "strip", stepX: CELL, left: 8, top: 8, width: 76, height: 72 }}
+      />
       {#each visible as entry, i (entry.path)}
         {@const index = first + i}
         <div
           class="thumb"
-          class:cursor={index === pane.cursor}
-          class:selected={pane.selected.has(entry.path)}
+          class:cursor={!pane.marquee && index === pane.cursor}
+          class:selected={pane.shownSelection.has(entry.path)}
           class:active
           style:transform="translateX({index * CELL + 8}px)"
-          onmousedown={(e) => {
-            pane.press(index, e);
-            startDrag(e, () => ({ kind: "entries", entries: pane.targets() }));
-          }}
+          data-select-index={index}
           ondblclick={() => pane.open(entry)}
           oncontextmenu={(e) => oncontext(e, index)}
           title={entry.name}
           role="option"
-          aria-selected={index === pane.cursor}
+          aria-selected={pane.shownSelection.has(entry.path)}
           tabindex="-1"
         >
           <FileIcon {entry} size={56} thumbnail />

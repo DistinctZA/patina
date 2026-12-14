@@ -2,9 +2,10 @@
   import { ChevronRight, Folder, HardDrive, House, Tag } from "@lucide/svelte";
   import { TAG_COLORS, formatDate, formatSize, isApp, type Entry, type SortBy } from "./api";
   import ColumnView from "./ColumnView.svelte";
-  import { drag, startDrag } from "./drag.svelte";
+  import { drag } from "./drag.svelte";
   import FileIcon from "./FileIcon.svelte";
   import GalleryView from "./GalleryView.svelte";
+  import Marquee from "./Marquee.svelte";
   import type { PaneState } from "./pane-state.svelte";
 
   let {
@@ -76,11 +77,15 @@
   const summary = $derived.by(() => {
     const count = pane.entries.length;
     const items = `${count} item${count === 1 ? "" : "s"}`;
-    const picked = pane.entries.filter((e) => pane.selected.has(e.path));
+    const selected = pane.shownSelection;
     let text = items;
-    if (picked.length > 0) {
-      const bytes = picked.reduce((sum, e) => sum + (e.isDir ? 0 : e.size), 0);
-      text = `${picked.length} of ${count} selected` + (bytes ? ` (${formatSize(bytes)})` : "");
+    if (selected.size) {
+      text = `${selected.size} of ${count} selected`;
+      // Don't rescan a large folder for the total size on every mousemove.
+      if (!pane.marquee) {
+        const bytes = pane.entries.reduce((sum, e) => sum + (!e.isDir && selected.has(e.path) ? e.size : 0), 0);
+        if (bytes) text += ` (${formatSize(bytes)})`;
+      }
     }
     if (pane.filter) text += ` matching “${pane.filter}”`;
     if (pane.available != null) text += `, ${formatSize(pane.available)} available`;
@@ -97,83 +102,6 @@
       viewport.scrollTop = top + rowH - viewport.clientHeight;
     scrollTop = viewport.scrollTop;
   });
-
-  // Drag a box across empty space to select; ⌘ or ⇧ adds to the selection.
-  // A plain click on empty space clears it, as in Finder.
-  let marquee = $state<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
-
-  function startMarquee(e: MouseEvent) {
-    if (e.button !== 0 || !viewport || (e.target as Element).closest(".row, .cell")) return;
-    const list = viewport;
-    const box = list.getBoundingClientRect();
-    // A press on the scrollbar scrolls; it doesn't start a box or clear the selection.
-    if (e.clientX - box.left >= list.clientWidth || e.clientY - box.top >= list.clientHeight) return;
-    // No text selection while drawing the box: it would reach the preview's
-    // text, and ⌘C would then copy that instead of the files. Focus still
-    // leaves the search field, as with any click.
-    e.preventDefault();
-    (document.activeElement as HTMLElement | null)?.blur();
-    // Content coordinates, so the box stays put while the list scrolls.
-    const at = (ev: MouseEvent) => [ev.clientX - box.left + list.scrollLeft, ev.clientY - box.top + list.scrollTop];
-    const [x0, y0] = at(e);
-    const keep = e.metaKey || e.shiftKey ? new Set(pane.selected) : new Set<string>();
-    if (!keep.size) pane.clearSelection();
-    let lastEvent = e;
-
-    const update = (ev: MouseEvent) => {
-      lastEvent = ev;
-      const [x1, y1] = at(ev);
-      marquee = { x0, y0, x1, y1 };
-      const picked = new Set(keep);
-      for (const i of hits(Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1))) {
-        picked.add(pane.entries[i].path);
-      }
-      pane.selectPaths(picked);
-    };
-    // Dragging the box past the top or bottom scrolls the list.
-    const scroller = setInterval(() => {
-      const y = lastEvent.clientY;
-      const step = y < box.top + 20 ? -14 : y > box.bottom - 20 ? 14 : 0;
-      if (marquee && step) {
-        list.scrollTop += step;
-        update(lastEvent);
-      }
-    }, 30);
-    const up = () => {
-      clearInterval(scroller);
-      marquee = null;
-      window.removeEventListener("mousemove", update);
-      window.removeEventListener("mouseup", up);
-    };
-    window.addEventListener("mousemove", update);
-    window.addEventListener("mouseup", up);
-  }
-
-  /** Indexes of the entries a box (content coordinates) touches. */
-  function hits(left: number, top: number, right: number, bottom: number): number[] {
-    const out: number[] = [];
-    const count = pane.entries.length;
-    if (!grid) {
-      for (let i = Math.max(0, Math.floor(top / ROW)); i <= Math.min(count - 1, Math.floor(bottom / ROW)); i++) out.push(i);
-      return out;
-    }
-    const rowFrom = Math.max(0, Math.floor((top - 8) / CELL_H));
-    const rowTo = Math.floor((bottom - 8) / CELL_H);
-    for (let r = rowFrom; r <= rowTo; r++) {
-      for (let c = 0; c < perRow; c++) {
-        const x = gridPad + c * CELL_W;
-        const i = r * perRow + c;
-        if (i < count && right >= x && left <= x + CELL_W) out.push(i);
-      }
-    }
-    return out;
-  }
-
-  /** Select on press; dragging afterwards carries the selection. */
-  function pickRow(index: number, e: MouseEvent) {
-    pane.press(index, e);
-    startDrag(e, () => ({ kind: "entries", entries: pane.targets() }));
-  }
 
   const columns: { key: SortBy; label: string }[] = [
     { key: "name", label: "Name" },
@@ -238,31 +166,31 @@
       bind:clientHeight={height}
       bind:clientWidth={width}
       onscroll={() => (scrollTop = viewport!.scrollTop)}
-      onmousedown={startMarquee}
       data-autoscroll="y"
       role="presentation"
     >
       <div class="spacer" style:height="{rows * rowH + (grid ? 12 : 0)}px">
-        {#if marquee}
-          <div
-            class="marquee"
-            style:left="{Math.min(marquee.x0, marquee.x1)}px"
-            style:top="{Math.min(marquee.y0, marquee.y1)}px"
-            style:width="{Math.abs(marquee.x1 - marquee.x0)}px"
-            style:height="{Math.abs(marquee.y1 - marquee.y0)}px"
-          ></div>
-        {/if}
+        <Marquee
+          {pane}
+          {viewport}
+          entries={pane.entries}
+          path={pane.path}
+          layout={grid
+            ? { kind: "grid", stepX: CELL_W, stepY: CELL_H, columns: perRow, left: gridPad + 6, top: 8, width: CELL_W - 12, height: 124 }
+            : { kind: "rows", height: ROW, top: 0 }}
+        />
         {#each visible as entry, i (entry.path)}
           {@const index = first + i}
           {#if grid}
             <div
               class="cell"
               class:drop-target={isDropTarget(entry.path)}
-              class:cursor={index === pane.cursor}
-              class:selected={pane.selected.has(entry.path)}
+              class:cursor={!pane.marquee && index === pane.cursor}
+              class:selected={pane.shownSelection.has(entry.path)}
               class:hidden-file={entry.isHidden}
               style:transform="translate({gridPad + (index % perRow) * CELL_W}px, {Math.floor(index / perRow) * CELL_H + 8}px)"
-              onmousedown={(e) => pickRow(index, e)}
+              data-select-index={index}
+              aria-selected={pane.shownSelection.has(entry.path)}
               ondblclick={() => pane.open(entry)}
               oncontextmenu={(e) => oncontext(e, index)}
               data-drop={dropPath(entry) && "folder"}
@@ -272,7 +200,7 @@
               tabindex="-1"
             >
               <div class="thumb"><FileIcon {entry} size={THUMB} thumbnail /></div>
-              <span class="cell-name" title={entry.name}>{entry.name}</span>
+              <span data-file-handle class="cell-name" title={entry.name}>{entry.name}</span>
               {#if entry.tags.some((t) => t.color)}
                 <span class="tags">
                   {#each entry.tags.filter((t) => t.color) as t (t.name)}
@@ -286,11 +214,12 @@
               class="row row-grid"
               class:drop-target={isDropTarget(entry.path)}
               class:stripe={index % 2 === 1}
-              class:cursor={index === pane.cursor}
-              class:selected={pane.selected.has(entry.path)}
+              class:cursor={!pane.marquee && index === pane.cursor}
+              class:selected={pane.shownSelection.has(entry.path)}
               class:hidden-file={entry.isHidden}
               style:transform="translateY({index * ROW}px)"
-              onmousedown={(e) => pickRow(index, e)}
+              data-select-index={index}
+              aria-selected={pane.shownSelection.has(entry.path)}
               ondblclick={() => pane.open(entry)}
               oncontextmenu={(e) => oncontext(e, index)}
               data-drop={dropPath(entry) && "folder"}
@@ -301,7 +230,7 @@
             >
               <span class="name">
                 <FileIcon {entry} size={16} />
-                <span class="label">{entry.name}</span>
+                <span data-file-handle class="label">{entry.name}</span>
                 {#if entry.isSymlink}<span class="link" title="Alias">↗</span>{/if}
                 {#each entry.tags.filter((t) => t.color) as t (t.name)}
                   <span class="dot" style:background={TAG_COLORS[t.color]} title={t.name}></span>
@@ -338,14 +267,6 @@
     height: 2px;
     border-radius: 0 0 2px 2px;
     background: transparent;
-  }
-  .marquee {
-    position: absolute;
-    z-index: 1;
-    border: 1px solid var(--blue);
-    border-radius: 3px;
-    background: rgba(47, 111, 228, 0.15);
-    pointer-events: none;
   }
   .crumb.drop-target {
     background: var(--blue);

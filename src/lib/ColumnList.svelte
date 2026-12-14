@@ -3,29 +3,29 @@
   import { isApp, type Entry } from "./api";
   import { drag } from "./drag.svelte";
   import FileIcon from "./FileIcon.svelte";
+  import Marquee from "./Marquee.svelte";
+  import type { PaneState } from "./pane-state.svelte";
 
   let {
+    pane,
     path,
     entries,
     cursor = -1,
-    selected = new Set<string>(),
     highlight = null,
     focused = false,
-    onrowdown,
     onrowdbl,
     onrowmenu,
   }: {
+    pane: PaneState;
     /** The folder this column lists; dropping on empty space goes here. */
     path: string;
     entries: Entry[];
     /** Row with the keyboard cursor (the pane's own column only). */
     cursor?: number;
-    selected?: Set<string>;
     /** Path shown as "open" in a parent column. */
     highlight?: string | null;
     /** Whether this column has the keyboard (draws selection in full colour). */
     focused?: boolean;
-    onrowdown: (index: number, e: MouseEvent) => void;
     onrowdbl: (entry: Entry) => void;
     onrowmenu: (index: number, e: MouseEvent) => void;
   } = $props();
@@ -66,17 +66,22 @@
   onscroll={() => (scrollTop = viewport!.scrollTop)}
 >
   <div class="spacer" style:height="{entries.length * ROW + 8}px">
+    <Marquee {pane} {viewport} {path} {entries} layout={{ kind: "rows", height: ROW, top: 4 }} />
     {#each visible as entry, i (entry.path)}
       {@const index = first + i}
+      {@const selected = pane.marquee?.folder === path
+        ? pane.marquee.paths.has(entry.path)
+        : cursor >= 0 ? pane.selected.has(entry.path) : entry.path === highlight}
       <div
         class="row"
-        class:cursor={focused && index === cursor}
-        class:selected={selected.has(entry.path) || entry.path === highlight}
-        class:focused
+        class:cursor={focused && !pane.marquee && index === cursor}
+        class:selected
+        class:focused={focused || pane.marquee?.folder === path}
+        data-select-index={index}
+        aria-selected={selected}
         class:hidden-file={entry.isHidden}
         class:drop-target={isDropTarget(entry.path)}
         style:transform="translateY({index * ROW + 4}px)"
-        onmousedown={(e) => onrowdown(index, e)}
         ondblclick={() => onrowdbl(entry)}
         oncontextmenu={(e) => {
           e.preventDefault();
@@ -90,7 +95,7 @@
         tabindex="-1"
       >
         <FileIcon {entry} size={16} />
-        <span class="label">{entry.name}</span>
+        <span data-file-handle class="label">{entry.name}</span>
         {#if entry.isDir && !isApp(entry)}<ChevronRight size={13} class="more" />{/if}
       </div>
     {/each}
@@ -142,7 +147,6 @@
     opacity: 0.5;
   }
   .label {
-    flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -150,6 +154,7 @@
   }
   .row :global(.more) {
     flex: none;
+    margin-left: auto;
     color: var(--faint);
   }
   .empty {

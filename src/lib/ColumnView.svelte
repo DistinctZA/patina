@@ -1,7 +1,6 @@
 <script lang="ts">
   import { api, formatSize, isApp, kindOf, type Entry } from "./api";
   import ColumnList from "./ColumnList.svelte";
-  import { startDrag } from "./drag.svelte";
   import FileIcon from "./FileIcon.svelte";
   import type { PaneState } from "./pane-state.svelte";
 
@@ -88,16 +87,6 @@
     strip.scrollLeft = Math.max(0, Math.min(own?.offsetLeft ?? 0, overflow));
   });
 
-  /**
-   * Clicking in another column makes that column the pane's folder, with the
-   * item selected; a folder then shows its contents in the peek column.
-   */
-  function pickIn(dir: string, entry: Entry, e: MouseEvent) {
-    if (e.button !== 0 || e.ctrlKey) return;
-    pane.load(dir, { focus: entry.path }).then(() => pane.moveCursor(pane.cursor));
-    startDrag(e, () => ({ kind: "entries", entries: [entry] }));
-  }
-
   /** Right-click in another column: go there with the item selected, then show the menu. */
   function menuIn(dir: string, entry: Entry, e: MouseEvent) {
     pane.load(dir, { focus: entry.path }).then((loaded) => {
@@ -112,25 +101,21 @@
 <div class="strip" bind:this={strip} data-autoscroll="x">
   {#each parents as col (col.path)}
     <ColumnList
+      {pane}
       path={col.path}
       entries={col.entries}
       highlight={col.open}
-      onrowdown={(i, e) => pickIn(col.path, col.entries[i], e)}
       onrowdbl={(entry) => pane.open(entry)}
       onrowmenu={(i, e) => menuIn(col.path, col.entries[i], e)}
     />
   {/each}
 
   <ColumnList
+    {pane}
     path={pane.path}
     entries={pane.entries}
     cursor={pane.cursor}
-    selected={pane.selected}
     focused={active}
-    onrowdown={(i, e) => {
-      pane.press(i, e);
-      startDrag(e, () => ({ kind: "entries", entries: pane.targets() }));
-    }}
     onrowdbl={(entry) => pane.open(entry)}
     onrowmenu={(i, e) => oncontext(e, i)}
   />
@@ -138,9 +123,9 @@
   {#if peek}
     {@const dir = peek.path}
     <ColumnList
+      {pane}
       path={dir}
       entries={peek.entries}
-      onrowdown={(i, e) => pickIn(dir, peek!.entries[i], e)}
       onrowdbl={(entry) => pane.open(entry)}
       onrowmenu={(i, e) => menuIn(dir, peek!.entries[i], e)}
     />

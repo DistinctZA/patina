@@ -44,8 +44,8 @@
   import Sidebar from "$lib/Sidebar.svelte";
   import Divider from "$lib/Divider.svelte";
 
-  const left = new PaneState("left");
-  const right = new PaneState("right");
+  const left = new PaneState("left", showError);
+  const right = new PaneState("right", showError);
   const panes = { left, right };
 
   let activeId = $state<"left" | "right">("left");
@@ -97,7 +97,9 @@
     toastTimer = setTimeout(() => (toast = null), ms);
   }
 
-  const showError = (err: unknown) => showToast(String(err), 5000);
+  function showError(err: unknown) {
+    showToast(String(err), 5000);
+  }
   const showNote = (message: string) => showToast(message, 2500);
 
   async function run(task: () => Promise<unknown>) {
@@ -345,6 +347,11 @@
     if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest("textarea, select"))) return;
 
     const pane = active;
+    // A selection in progress mustn't send file commands to the old selection.
+    if (pane.marquee || pane.loadingSelection) {
+      e.preventDefault();
+      return;
+    }
     const grid = pane.view === "grid";
     const columns = pane.view === "columns";
     const sideways = grid || pane.view === "gallery";

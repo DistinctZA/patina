@@ -428,3 +428,55 @@ test("navigation supersedes a failed ancestor lookup during recovery", async () 
   await refreshing;
   assert.equal(pane.path, "/new/deep");
 });
+
+test("a box previews without changing the Shift anchor and commits at the pointer end", () => {
+  const pane = new PaneState("left");
+  pane.all = [entry("A"), entry("B"), entry("C"), entry("D")];
+  pane.moveCursor(0);
+  const paths = new Set(["/fixture/B", "/fixture/C"]);
+  pane.marquee = { folder: pane.path, paths };
+  assert.deepEqual(pane.shownSelection, paths);
+  assert.equal(pane.cursor, 0);
+  assert.deepEqual(pressSpace(pane, { key: "Backspace", metaKey: true }), { calls: [], prevented: true });
+  pane.marquee = null;
+  pane.moveCursor(1, true);
+  assert.deepEqual(pane.targets(), pane.all.slice(0, 2));
+  pane.selectPaths(paths, 2);
+  assert.equal(pane.cursor, 2);
+  assert.deepEqual(pane.targets(), pane.all.slice(1, 3));
+  pane.moveCursor(3, true);
+  assert.deepEqual(pane.targets(), pane.all.slice(2));
+});
+
+test("a neighbouring column rechecks the selection and focuses a survivor if the last item vanished", async () => {
+  const pane = new PaneState("left");
+  const request = deferred();
+  api.listDir = () => request.promise;
+  const loaded = pane.load("/fixture", { select: new Set(["/fixture/B", "/fixture/C"]), focus: "/fixture/C" });
+  assert.deepEqual(pressSpace(pane), { calls: [], prevented: true });
+  request.resolve(listing("/fixture", [entry("A"), entry("B")]));
+  assert.equal(await loaded, true);
+  assert.equal(pane.cursor, 1);
+  assert.deepEqual(pane.targets(), [entry("B")]);
+  assert.equal(pane.loadingSelection, false);
+});
+
+test("an obsolete column selection cannot open an unrelated file or override later navigation", async () => {
+  const pane = new PaneState("left");
+  pane.path = "/original";
+  api.listDir = async path => listing(path, [entry("unrelated")]);
+  const opts = { select: new Set(["/fixture/removed"]), focus: "/fixture/removed" };
+  await assert.rejects(pane.load("/fixture", opts), /no longer in this folder/);
+  assert.equal(pane.path, "/original");
+  assert.equal(pane.canGoBack, false);
+  assert.equal(pane.loadingSelection, false);
+
+  const stale = deferred();
+  api.listDir = async path => path === "/fixture" ? stale.promise : listing(path);
+  const load = pane.load("/fixture", opts);
+  await pane.load("/new");
+  stale.resolve(listing("/fixture", [entry("removed")]));
+  assert.equal(await load, false);
+  assert.equal(pane.path, "/new");
+  assert.equal(pane.selected.size, 0);
+});

@@ -25,12 +25,18 @@ export class PaneState {
   });
   /** Paths of selected entries. Replaced, never mutated, so the UI updates. */
   selected = $state.raw<Set<string>>(new Set());
+  /** Drawing a box previews a selection without moving the cursor or its Shift anchor. */
+  marquee = $state.raw<{ folder: string; paths: Set<string> } | null>(null);
+  get shownSelection() {
+    return this.marquee?.folder === this.path ? this.marquee.paths : this.selected;
+  }
   cursor = $state(0);
   showHidden = $state(false);
   sortBy = $state<SortBy>("name");
   desc = $state(false);
   view = $state<View>("list");
   loading = $state(false);
+  loadingSelection = false;
   /** Items per row in grid view; set by the pane component as it resizes. */
   columns = 1;
 
@@ -45,7 +51,7 @@ export class PaneState {
   private back = $state<string[]>([]);
   private forward = $state<string[]>([]);
 
-  constructor(id: string) {
+  constructor(id: string, readonly reportError: (error: unknown) => void = console.error) {
     this.id = id;
   }
 
@@ -101,12 +107,17 @@ export class PaneState {
 
   /**
    * Shows `location`. `focus` puts the cursor on that entry (by path); `keep`
-   * preserves the cursor, selection and search, for refreshes. Resolves to
+   * preserves the cursor, selection and search for refreshes. Use `select`
+   * when selecting items in a neighbouring column. Resolves to
    * false if a newer load overtook this one (so nothing changed).
    */
-  async load(location: string, opts: { focus?: string; keep?: boolean; history?: boolean } = {}): Promise<boolean> {
+  async load(
+    location: string,
+    opts: { focus?: string; keep?: boolean; history?: boolean; select?: Set<string> } = {},
+  ): Promise<boolean> {
     const id = ++this.loadId;
     this.loading = true;
+    this.loadingSelection = !!opts.select;
     try {
       const tag = location.startsWith(TAG_PREFIX) ? location.slice(TAG_PREFIX.length) : null;
       const listing = tag
@@ -114,12 +125,17 @@ export class PaneState {
         : await api.listDir(location, this.showHidden, this.sortBy, this.desc);
       if (id !== this.loadId) return false;
 
+      // A neighbouring column can be stale. Resolve the selection against
+      // the fresh listing before changing folders, never falling back to row 0.
+      const { select } = opts;
+      const picked = select ? listing.entries.filter((e) => select.has(e.path)) : null;
+      if (picked && !picked.length) throw new Error("The selected items are no longer in this folder.");
+
       if (opts.history !== false && this.path && listing.path !== this.path) {
         this.back.push(this.path);
         this.forward = [];
       }
       const cursorPath = opts.focus ?? (opts.keep ? this.current?.path : undefined);
-      const stillThere = new Set(listing.entries.map((e) => e.path));
 
       if (!opts.keep) this.filter = "";
       this.path = listing.path;
@@ -128,13 +144,13 @@ export class PaneState {
       this.device = listing.device;
       this.all = listing.entries;
 
-      const found = cursorPath ? this.entries.findIndex((e) => e.path === cursorPath) : -1;
+      let found = cursorPath ? this.entries.findIndex((e) => e.path === cursorPath) : -1;
+      if (picked && found < 0) found = this.entries.indexOf(picked[0]);
       this.cursor = found >= 0 ? found : opts.keep ? Math.min(this.cursor, this.entries.length - 1) : 0;
       this.cursor = Math.max(0, this.cursor);
       this.anchor = this.cursor;
-      this.selected = opts.keep
-        ? new Set([...this.selected].filter((p) => stillThere.has(p)))
-        : new Set();
+      const selection = picked ?? (opts.keep ? listing.entries.filter((e) => this.selected.has(e.path)) : []);
+      this.selected = new Set(selection.map((entry) => entry.path));
 
       // Watching is a nicety: if it fails (e.g. no permission) the listing
       // still shows, it just won't refresh by itself.
@@ -151,6 +167,7 @@ export class PaneState {
     } finally {
       if (id === this.loadId) {
         this.loading = false;
+        this.loadingSelection = false;
         const pending = this.refreshPending;
         this.refreshPending = null;
         if (pending && pending === this.path) {
@@ -312,11 +329,11 @@ export class PaneState {
     window.addEventListener("mouseup", release);
   }
 
-  /** Selects exactly these paths (from a drag-to-select box). */
-  selectPaths(paths: Set<string>) {
+  /** Keep the cursor near the pointer, or on the first match after a rename. */
+  selectPaths(paths: Set<string>, focus?: number) {
     this.selected = paths;
-    const first = this.entries.findIndex((e) => paths.has(e.path));
-    if (first >= 0) this.cursor = this.anchor = first;
+    const index = focus ?? this.entries.findIndex((e) => paths.has(e.path));
+    if (index >= 0 && paths.has(this.entries[index]?.path)) this.cursor = this.anchor = index;
   }
 
   selectAll() {
